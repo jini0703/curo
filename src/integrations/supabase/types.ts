@@ -16,6 +16,7 @@ export type Database = {
           error_message: string | null;
           model: string | null;
           reply: string | null;
+          request_hash: string | null;
           request_id: string;
           status: string;
           updated_at: string;
@@ -29,6 +30,7 @@ export type Database = {
           error_message?: string | null;
           model?: string | null;
           reply?: string | null;
+          request_hash?: string | null;
           request_id: string;
           status: string;
           updated_at?: string;
@@ -42,6 +44,7 @@ export type Database = {
           error_message?: string | null;
           model?: string | null;
           reply?: string | null;
+          request_hash?: string | null;
           request_id?: string;
           status?: string;
           updated_at?: string;

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { createServerFn } from "@tanstack/react-start";
+import { setResponseStatus } from "@tanstack/react-start/server";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { openingLine } from "./prompts";
@@ -10,7 +11,11 @@ import {
 } from "./groq.server";
 import { analyzeUserSpeech } from "./speech-stats";
 import { enforceChatRateLimit, enforceSummaryRateLimit } from "./rate-limit.server";
-import { createSupabaseChatTurnStore, executeIdempotentChatTurn } from "./chat-turn.server";
+import {
+  createSupabaseChatTurnStore,
+  executeIdempotentChatTurn,
+  IdempotencyConflictError,
+} from "./chat-turn.server";
 
 const ModeEnum = z.enum(["interview", "companion"]);
 const RobotEnum = z.enum(["aria", "leo"]);
@@ -158,6 +163,7 @@ export const sendMessage = createServerFn({ method: "POST" })
 
     const rate = enforceChatRateLimit(userId);
     if (!rate.allowed) {
+      setResponseStatus(429);
       throw new Error(
         `You're sending messages a little too fast. Please wait ${rate.retryAfterSec}s and try again.`,
       );
@@ -166,13 +172,21 @@ export const sendMessage = createServerFn({ method: "POST" })
     const requestId = data.requestId ?? crypto.randomUUID();
     const store = createSupabaseChatTurnStore(supabase);
 
-    return executeIdempotentChatTurn({
-      store,
-      userId,
-      conversationId: data.conversationId,
-      userText: data.userText,
-      requestId,
-    });
+    try {
+      return await executeIdempotentChatTurn({
+        store,
+        userId,
+        conversationId: data.conversationId,
+        userText: data.userText,
+        requestId,
+      });
+    } catch (err) {
+      if (err instanceof IdempotencyConflictError) {
+        setResponseStatus(409);
+        throw err;
+      }
+      throw err;
+    }
   });
 
 export const endConversation = createServerFn({ method: "POST" })

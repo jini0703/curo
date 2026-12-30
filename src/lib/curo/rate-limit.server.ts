@@ -1,8 +1,15 @@
 /**
- * Lightweight, zero-dependency per-instance sliding-window rate limiter.
- * Protects Groq and ElevenLabs endpoints against rapid request loops and quota abuse.
- * Note: For multi-region/distributed enforcement across serverless instances,
- * back this with Redis/Upstash or a dedicated database table.
+ * Best-effort, PER-SERVERLESS-INSTANCE in-memory sliding-window rate limiter.
+ *
+ * IMPORTANT LIMITATIONS (NOT A GLOBAL PRODUCTION RATE LIMIT):
+ * - State lives in a process-local JavaScript Map inside a single warm server/function instance.
+ * - Counts are NOT shared across concurrent Vercel serverless instances or regions, and
+ *   counters reset whenever an instance cold-starts or recycles.
+ * - This provides zero-dependency burst protection on a warm instance (e.g. tight client loops
+ *   or repeated clicks), NOT strict global quota enforcement across all production traffic.
+ * - To enforce global production rate limits across all instances, replace this backing store
+ *   with a shared backend (such as Upstash Redis or a dedicated PostgreSQL rate-limit table)
+ *   and test it against that shared store.
  */
 
 type BucketEntry = {
@@ -50,7 +57,6 @@ export function checkRateLimit(
   const used = existing.reduce((sum, entry) => sum + entry.cost, 0);
 
   if (used + cost > opts.maxCost) {
-    // Calculate earliest timestamp whose expiration frees enough budget
     let freed = 0;
     let retryAfterMs = opts.windowMs;
     const needed = used + cost - opts.maxCost;
@@ -78,6 +84,7 @@ export function checkRateLimit(
   };
 }
 
+/** Per-instance burst guard for Groq chat completions (not a global distributed limit). */
 export function enforceChatRateLimit(userId: string, now?: number): RateLimitResult {
   const perMinute = checkRateLimit(`chat:min:${userId}`, {
     maxCost: 20,
@@ -93,6 +100,7 @@ export function enforceChatRateLimit(userId: string, now?: number): RateLimitRes
   });
 }
 
+/** Per-instance burst guard for end-of-conversation summaries (not a global distributed limit). */
 export function enforceSummaryRateLimit(userId: string, now?: number): RateLimitResult {
   return checkRateLimit(`summary:5m:${userId}`, {
     maxCost: 10,
@@ -101,6 +109,7 @@ export function enforceSummaryRateLimit(userId: string, now?: number): RateLimit
   });
 }
 
+/** Per-instance burst guard for ElevenLabs TTS synthesis (not a global distributed limit). */
 export function enforceTtsRateLimit(
   userId: string,
   charCount: number,

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import { systemPromptFor } from "./prompts.ts";
@@ -7,6 +8,33 @@ import {
   type GroqCompletionOptions,
   type GroqCompletionResult,
 } from "./groq.server.ts";
+
+export class IdempotencyConflictError extends Error {
+  readonly statusCode = 409;
+  readonly status = 409;
+
+  constructor(
+    message = "This request ID was already used with a different message or conversation.",
+  ) {
+    super(message);
+    this.name = "IdempotencyConflictError";
+  }
+}
+
+/**
+ * Deterministic SHA-256 hex digest binding a client requestId to the exact
+ * (authenticated userId, conversationId, submitted message) tuple.
+ */
+export function computeRequestPayloadHash(
+  userId: string,
+  conversationId: string,
+  userText: string,
+): string {
+  return crypto
+    .createHash("sha256")
+    .update(JSON.stringify([userId, conversationId, userText]))
+    .digest("hex");
+}
 
 export type PersistedMessage = {
   id: string;
@@ -32,10 +60,11 @@ type ConversationRow = {
   tone: string | null;
 };
 
-type ChatRequestRow = {
+export type ChatRequestRow = {
   request_id: string;
   conversation_id: string;
   user_id: string;
+  request_hash: string | null;
   status: "pending" | "completed" | "failed";
   user_message_id: string | null;
   assistant_message_id: string | null;
@@ -66,9 +95,15 @@ export interface ChatTurnStore {
     requestId: string,
     conversationId: string,
     userId: string,
+    requestHash: string,
   ): Promise<"acquired" | "exists" | "table_missing">;
   getRequest(requestId: string, userId: string): Promise<ChatRequestRow | null>;
-  tryReclaimRequest(requestId: string, userId: string, staleBeforeIso: string): Promise<boolean>;
+  tryReclaimRequest(
+    requestId: string,
+    userId: string,
+    requestHash: string,
+    staleBeforeIso: string,
+  ): Promise<boolean>;
   markRequestCompleted(
     requestId: string,
     userId: string,
@@ -95,15 +130,23 @@ function isUniqueViolation(err: { code?: string; message?: string } | null | und
   return Boolean(err && (err.code === "23505" || /duplicate key/i.test(err.message ?? "")));
 }
 
-function isMissingSchemaError(
+function isMissingColumnError(
   err: { code?: string; message?: string } | null | undefined,
 ): boolean {
   return Boolean(
     err &&
+    (err.code === "42703" ||
+      err.code === "PGRST204" ||
+      /column .* does not exist|could not find the .* column/i.test(err.message ?? "")),
+  );
+}
+
+function isMissingTableError(err: { code?: string; message?: string } | null | undefined): boolean {
+  return Boolean(
+    err &&
     (err.code === "42P01" ||
-      err.code === "42703" ||
       err.code === "PGRST205" ||
-      /does not exist|could not find the table/i.test(err.message ?? "")),
+      /relation .* does not exist|could not find the table/i.test(err.message ?? "")),
   );
 }
 
@@ -150,7 +193,7 @@ export function createSupabaseChatTurnStore(supabase: SupabaseClient<Database>):
         .eq("client_request_id", requestId)
         .order("created_at", { ascending: true });
       if (error) {
-        if (isMissingSchemaError(error)) return [];
+        if (isMissingColumnError(error) || isMissingTableError(error)) return [];
         console.error("[sendMessage] fetch messages by requestId failed:", error.message);
         return [];
       }
@@ -173,21 +216,39 @@ export function createSupabaseChatTurnStore(supabase: SupabaseClient<Database>):
       return (data ?? []) as PersistedMessage[];
     },
 
-    async tryInsertPendingRequest(requestId, conversationId, userId) {
+    async tryInsertPendingRequest(requestId, conversationId, userId, requestHash) {
       const nowIso = new Date().toISOString();
       const { error } = await supabase.from("chat_requests").insert({
         request_id: requestId,
         conversation_id: conversationId,
         user_id: userId,
+        request_hash: requestHash,
         status: "pending",
         updated_at: nowIso,
       });
 
       if (!error) return "acquired";
       if (isUniqueViolation(error)) return "exists";
-      if (isMissingSchemaError(error)) {
+      if (isMissingColumnError(error)) {
+        // Fallback if 20261230153000_chat_request_payload_hash.sql hasn't been applied yet
         console.warn(
-          "[sendMessage] chat_requests table not found; apply migration 20261230150000_harden_rls_and_idempotency.sql to enable DB-backed idempotency.",
+          "[sendMessage] chat_requests.request_hash column missing; apply migration 20261230153000_chat_request_payload_hash.sql.",
+        );
+        const { error: legacyErr } = await supabase.from("chat_requests").insert({
+          request_id: requestId,
+          conversation_id: conversationId,
+          user_id: userId,
+          status: "pending",
+          updated_at: nowIso,
+        });
+        if (!legacyErr) return "acquired";
+        if (isUniqueViolation(legacyErr)) return "exists";
+        if (isMissingTableError(legacyErr)) return "table_missing";
+        throw new Error("Could not process your request right now. Please try again.");
+      }
+      if (isMissingTableError(error)) {
+        console.warn(
+          "[sendMessage] chat_requests table not found; apply migrations 20261230150000 and 20261230153000 to enable DB-backed idempotency.",
         );
         return "table_missing";
       }
@@ -199,31 +260,57 @@ export function createSupabaseChatTurnStore(supabase: SupabaseClient<Database>):
       const { data, error } = await supabase
         .from("chat_requests")
         .select(
-          "request_id, conversation_id, user_id, status, user_message_id, assistant_message_id, reply, model, error_message, updated_at",
+          "request_id, conversation_id, user_id, request_hash, status, user_message_id, assistant_message_id, reply, model, error_message, updated_at",
         )
         .eq("request_id", requestId)
         .eq("user_id", userId)
         .maybeSingle();
+
       if (error) {
+        if (isMissingColumnError(error)) {
+          const { data: legacyData, error: legacyErr } = await supabase
+            .from("chat_requests")
+            .select(
+              "request_id, conversation_id, user_id, status, user_message_id, assistant_message_id, reply, model, error_message, updated_at",
+            )
+            .eq("request_id", requestId)
+            .eq("user_id", userId)
+            .maybeSingle();
+          if (legacyErr || !legacyData) return null;
+          return { ...legacyData, request_hash: null } as ChatRequestRow;
+        }
         console.error("[sendMessage] fetch request failed:", error.message);
         return null;
       }
       return data as ChatRequestRow | null;
     },
 
-    async tryReclaimRequest(requestId, userId, staleBeforeIso) {
+    async tryReclaimRequest(requestId, userId, requestHash, staleBeforeIso) {
       const nowIso = new Date().toISOString();
-      // Atomically claim a failed request, or a stale pending request whose worker crashed.
+      // Atomically reclaim ONLY when request_hash matches (or is null on legacy rows),
+      // and status is failed or stale pending.
       const { data, error } = await supabase
         .from("chat_requests")
         .update({ status: "pending", error_message: null, updated_at: nowIso })
         .eq("request_id", requestId)
         .eq("user_id", userId)
+        .eq("request_hash", requestHash)
         .or(`status.eq.failed,and(status.eq.pending,updated_at.lt.${staleBeforeIso})`)
         .select("request_id")
         .maybeSingle();
 
       if (error) {
+        if (isMissingColumnError(error)) {
+          const { data: legacyData, error: legacyErr } = await supabase
+            .from("chat_requests")
+            .update({ status: "pending", error_message: null, updated_at: nowIso })
+            .eq("request_id", requestId)
+            .eq("user_id", userId)
+            .or(`status.eq.failed,and(status.eq.pending,updated_at.lt.${staleBeforeIso})`)
+            .select("request_id")
+            .maybeSingle();
+          return !legacyErr && Boolean(legacyData);
+        }
         console.error("[sendMessage] reclaim request failed:", error.message);
         return false;
       }
@@ -291,7 +378,6 @@ export function createSupabaseChatTurnStore(supabase: SupabaseClient<Database>):
 
       if (error) {
         if (params.requestId && isUniqueViolation(error)) {
-          // Concurrent or crashed worker already persisted messages for this requestId.
           const existing = await this.getMessagesByRequestId(
             params.conversationId,
             params.userId,
@@ -299,8 +385,7 @@ export function createSupabaseChatTurnStore(supabase: SupabaseClient<Database>):
           );
           if (existing.length > 0) return existing;
         }
-        if (params.requestId && isMissingSchemaError(error)) {
-          // Retry without client_request_id if migration hasn't run yet.
+        if (params.requestId && isMissingColumnError(error)) {
           const { data: fallbackData, error: fallbackErr } = await supabase
             .from("messages")
             .insert([
@@ -333,6 +418,50 @@ export function createSupabaseChatTurnStore(supabase: SupabaseClient<Database>):
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function assertMatchingRequestPayload(
+  store: ChatTurnStore,
+  existing: ChatRequestRow | null,
+  expected: {
+    userId: string;
+    conversationId: string;
+    userText: string;
+    requestHash: string;
+  },
+): Promise<ChatRequestRow> {
+  if (!existing) {
+    // Request ID exists in DB PK (e.g. owned by another user) and cannot be read via RLS
+    throw new IdempotencyConflictError();
+  }
+  if (
+    existing.user_id !== expected.userId ||
+    existing.conversation_id !== expected.conversationId
+  ) {
+    throw new IdempotencyConflictError();
+  }
+  if (existing.request_hash !== null) {
+    if (existing.request_hash !== expected.requestHash) {
+      throw new IdempotencyConflictError();
+    }
+    return existing;
+  }
+
+  // Legacy row created before request_hash column existed: verify against stored user message if present
+  const storedMsgs = existing.user_message_id
+    ? await store.getMessagesByIds(expected.conversationId, expected.userId, [
+        existing.user_message_id,
+      ])
+    : await store.getMessagesByRequestId(
+        expected.conversationId,
+        expected.userId,
+        existing.request_id,
+      );
+  const storedUser = storedMsgs.find((m) => m.role === "user");
+  if (storedUser && storedUser.content !== expected.userText) {
+    throw new IdempotencyConflictError();
+  }
+  return existing;
 }
 
 async function resolveCompletedRequest(
@@ -388,39 +517,47 @@ export async function executeIdempotentChatTurn(params: {
     throw new Error("Conversation not found");
   }
 
+  const requestHash = computeRequestPayloadHash(userId, conv.id, userText);
   let hasIdempotencyTable = true;
-  const lockResult = await store.tryInsertPendingRequest(requestId, conv.id, userId);
+  const lockResult = await store.tryInsertPendingRequest(requestId, conv.id, userId, requestHash);
 
   if (lockResult === "table_missing") {
     hasIdempotencyTable = false;
   } else if (lockResult === "exists") {
-    // Another request with this exact requestId already exists.
-    const staleCutoff = new Date(Date.now() - stalePendingMs).toISOString();
-    const existing = await store.getRequest(requestId, userId);
-
-    if (!existing || existing.conversation_id !== conv.id) {
-      throw new Error("Duplicate request ID conflict. Please send your message again.");
-    }
+    const rawExisting = await store.getRequest(requestId, userId);
+    // Validate payload hash BEFORE returning cached response, polling, or reclaiming.
+    const existing = await assertMatchingRequestPayload(store, rawExisting, {
+      userId,
+      conversationId: conv.id,
+      userText,
+      requestHash,
+    });
 
     if (existing.status === "completed") {
       return resolveCompletedRequest(store, existing, conv.id, userId);
     }
 
+    const staleCutoff = new Date(Date.now() - stalePendingMs).toISOString();
     const canTryReclaim =
       existing.status === "failed" ||
       (existing.status === "pending" && existing.updated_at < staleCutoff);
 
     let acquired = false;
     if (canTryReclaim) {
-      acquired = await store.tryReclaimRequest(requestId, userId, staleCutoff);
+      acquired = await store.tryReclaimRequest(requestId, userId, requestHash, staleCutoff);
     }
 
     if (!acquired) {
-      // Wait for the in-flight request to finish so concurrent retries never double-call Groq.
       for (let attempt = 0; attempt < maxPollAttempts; attempt++) {
         await sleep(pollIntervalMs);
-        const latest = await store.getRequest(requestId, userId);
-        if (!latest) break;
+        const rawLatest = await store.getRequest(requestId, userId);
+        if (!rawLatest) break;
+        const latest = await assertMatchingRequestPayload(store, rawLatest, {
+          userId,
+          conversationId: conv.id,
+          userText,
+          requestHash,
+        });
         if (latest.status === "completed") {
           return resolveCompletedRequest(store, latest, conv.id, userId);
         }
@@ -434,13 +571,15 @@ export async function executeIdempotentChatTurn(params: {
     }
   }
 
-  // Safety check after acquiring/reclaiming: if a prior worker crashed AFTER persisting
-  // messages but BEFORE marking chat_requests completed, return those messages without
-  // invoking Groq a second time.
+  // Crash-recovery check: if messages for this requestId were already persisted before
+  // chat_requests transitioned to completed, validate content and return them.
   if (hasIdempotencyTable) {
     const alreadyPersisted = await store.getMessagesByRequestId(conv.id, userId, requestId);
     const existingUser = alreadyPersisted.find((m) => m.role === "user") ?? null;
     const existingAssistant = alreadyPersisted.find((m) => m.role === "assistant") ?? null;
+    if (existingUser && existingUser.content !== userText) {
+      throw new IdempotencyConflictError();
+    }
     if (existingUser && existingAssistant) {
       await store.markRequestCompleted(requestId, userId, {
         userMessageId: existingUser.id,

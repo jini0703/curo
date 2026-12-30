@@ -5,7 +5,9 @@ import path from "node:path";
 import crypto from "node:crypto";
 
 import {
+  computeRequestPayloadHash,
   executeIdempotentChatTurn,
+  IdempotencyConflictError,
   type ChatTurnStore,
   type PersistedMessage,
 } from "../chat-turn.server.ts";
@@ -68,6 +70,7 @@ function createMockRlsStore() {
       request_id: string;
       conversation_id: string;
       user_id: string;
+      request_hash: string | null;
       status: "pending" | "completed" | "failed";
       user_message_id: string | null;
       assistant_message_id: string | null;
@@ -115,7 +118,7 @@ function createMockRlsStore() {
         )
         .map(({ id, role, content, created_at }) => ({ id, role, content, created_at }));
     },
-    async tryInsertPendingRequest(requestId, conversationId, userId) {
+    async tryInsertPendingRequest(requestId, conversationId, userId, requestHash) {
       if (!ownsConversation(conversationId, userId)) {
         throw new Error("RLS violation: cannot create chat_request for foreign conversation");
       }
@@ -124,6 +127,7 @@ function createMockRlsStore() {
         request_id: requestId,
         conversation_id: conversationId,
         user_id: userId,
+        request_hash: requestHash,
         status: "pending",
         user_message_id: null,
         assistant_message_id: null,
@@ -141,9 +145,12 @@ function createMockRlsStore() {
       }
       return { ...req };
     },
-    async tryReclaimRequest(requestId, userId, staleBeforeIso) {
+    async tryReclaimRequest(requestId, userId, requestHash, staleBeforeIso) {
       const req = chatRequests.get(requestId);
       if (!req || req.user_id !== userId || !ownsConversation(req.conversation_id, userId)) {
+        return false;
+      }
+      if (req.request_hash !== requestHash) {
         return false;
       }
       const reclaimable =
@@ -248,6 +255,28 @@ describe("1 & 2. RLS policy SQL + cross-user access & unauthorized message inser
       /from public\.conversations c[\s\S]*c\.id = messages\.conversation_id[\s\S]*c\.user_id = auth\.uid\(\)/i,
     );
     assert.doesNotMatch(sql, /\bdrop\s+table\b|\btruncate\b|disable row level security/i);
+
+    const hashMigrationPath = path.resolve(
+      process.cwd(),
+      "supabase/migrations/20261230153000_chat_request_payload_hash.sql",
+    );
+    const hashSql = fs.readFileSync(hashMigrationPath, "utf8");
+    assert.match(
+      hashSql,
+      /alter table public\.chat_requests[\s\S]*add column if not exists request_hash text/i,
+    );
+
+    const rlsTestSql = fs.readFileSync(
+      path.resolve(process.cwd(), "supabase/tests/rls_verification.sql"),
+      "utf8",
+    );
+    assert.match(rlsTestSql, /User B could SELECT User A conversation/i);
+    assert.match(rlsTestSql, /User B could INSERT conversation owned by User A/i);
+    assert.match(rlsTestSql, /User B could UPDATE User A conversation/i);
+    assert.match(rlsTestSql, /User B could DELETE User A conversation/i);
+    assert.match(rlsTestSql, /User B inserted a message into User A conversation/i);
+    assert.match(rlsTestSql, /User B moved own message into User A conversation/i);
+    assert.match(rlsTestSql, /User B inserted chat_request referencing User A conversation/i);
   });
 
   it("blocks cross-user conversation access and unauthorized message insertion (simulated RLS)", async () => {
@@ -458,6 +487,183 @@ describe("3 & 4. Server-side DB-backed idempotency, duplicate request IDs & lost
     });
     assert.equal(recovered.reply, "I'm right here with you.");
     assert.equal(messages.length, 2);
+  });
+
+  it("computes deterministic payload hashes bound to userId, conversationId, and userText", () => {
+    const h1 = computeRequestPayloadHash("user-a", "conv-1", "hello");
+    const h2 = computeRequestPayloadHash("user-a", "conv-1", "hello");
+    const hDiffUser = computeRequestPayloadHash("user-b", "conv-1", "hello");
+    const hDiffConv = computeRequestPayloadHash("user-a", "conv-2", "hello");
+    const hDiffMsg = computeRequestPayloadHash("user-a", "conv-1", "different");
+
+    assert.equal(h1, h2);
+    assert.equal(h1.length, 64);
+    assert.notEqual(h1, hDiffUser);
+    assert.notEqual(h1, hDiffConv);
+    assert.notEqual(h1, hDiffMsg);
+  });
+
+  it("rejects reusing a requestId with a different payload with HTTP 409 across completed, pending, failed, cross-conversation, and cross-user states", async () => {
+    const { store, conversations, messages } = createMockRlsStore();
+    const userA = "11111111-1111-1111-1111-111111111111";
+    const userB = "22222222-2222-2222-2222-222222222222";
+    const convA1 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1";
+    const convA2 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2";
+    const convB1 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1";
+
+    conversations.set(convA1, {
+      id: convA1,
+      user_id: userA,
+      mode: "companion",
+      robot: "aria",
+      category: "Motivation",
+      subcategory: null,
+      tone: "Friendly",
+    });
+    conversations.set(convA2, {
+      id: convA2,
+      user_id: userA,
+      mode: "interview",
+      robot: "leo",
+      category: "Tech",
+      subcategory: null,
+      tone: "Professional",
+    });
+    conversations.set(convB1, {
+      id: convB1,
+      user_id: userB,
+      mode: "companion",
+      robot: "aria",
+      category: "Motivation",
+      subcategory: null,
+      tone: "Friendly",
+    });
+
+    // 1. Completed request reused with DIFFERENT message text -> 409 Conflict
+    const completedReqId = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeee1";
+    let groqCalls = 0;
+    const completeFn = async () => {
+      groqCalls += 1;
+      return { content: "Original reply", model: "openai/gpt-oss-20b" };
+    };
+
+    const ok = await executeIdempotentChatTurn({
+      store,
+      userId: userA,
+      conversationId: convA1,
+      userText: "Original message",
+      requestId: completedReqId,
+      completeFn,
+    });
+    assert.equal(ok.reply, "Original reply");
+    assert.equal(groqCalls, 1);
+
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store,
+          userId: userA,
+          conversationId: convA1,
+          userText: "A completely different message",
+          requestId: completedReqId,
+          completeFn,
+        }),
+      (err: unknown) => err instanceof IdempotencyConflictError && err.statusCode === 409,
+    );
+
+    // 2. Completed request reused in a DIFFERENT conversation -> 409 Conflict
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store,
+          userId: userA,
+          conversationId: convA2,
+          userText: "Original message",
+          requestId: completedReqId,
+          completeFn,
+        }),
+      (err: unknown) => err instanceof IdempotencyConflictError && err.statusCode === 409,
+    );
+
+    // 3. Completed request reused by a DIFFERENT user in their own conversation -> 409 Conflict
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store,
+          userId: userB,
+          conversationId: convB1,
+          userText: "Original message",
+          requestId: completedReqId,
+          completeFn,
+        }),
+      (err: unknown) => err instanceof IdempotencyConflictError && err.statusCode === 409,
+    );
+    assert.equal(groqCalls, 1, "Mismatched retries must never invoke Groq");
+    assert.equal(messages.length, 2);
+
+    // 4. Failed request reused with DIFFERENT message text -> 409 Conflict (must NOT reclaim)
+    const failedReqId = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeee2";
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store,
+          userId: userA,
+          conversationId: convA1,
+          userText: "First failed message",
+          requestId: failedReqId,
+          completeFn: async () => {
+            throw new Error("Groq temporary error");
+          },
+        }),
+      /Groq temporary error/,
+    );
+
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store,
+          userId: userA,
+          conversationId: convA1,
+          userText: "Different text on failed requestId",
+          requestId: failedReqId,
+          completeFn,
+        }),
+      (err: unknown) => err instanceof IdempotencyConflictError && err.statusCode === 409,
+    );
+    assert.equal(groqCalls, 1);
+
+    // 5. Pending (in-flight) request reused concurrently with DIFFERENT text -> 409 Conflict
+    const pendingReqId = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeee3";
+    const inflight = executeIdempotentChatTurn({
+      store,
+      userId: userA,
+      conversationId: convA1,
+      userText: "In-flight original message",
+      requestId: pendingReqId,
+      completeFn: async () => {
+        await new Promise((r) => setTimeout(r, 40));
+        return { content: "In-flight reply", model: "openai/gpt-oss-20b" };
+      },
+      pollIntervalMs: 10,
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store,
+          userId: userA,
+          conversationId: convA1,
+          userText: "Tampered concurrent message",
+          requestId: pendingReqId,
+          completeFn,
+          pollIntervalMs: 10,
+        }),
+      (err: unknown) => err instanceof IdempotencyConflictError && err.statusCode === 409,
+    );
+
+    const inflightResult = await inflight;
+    assert.equal(inflightResult.reply, "In-flight reply");
   });
 });
 
