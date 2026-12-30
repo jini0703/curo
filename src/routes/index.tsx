@@ -13,6 +13,7 @@ import { extractAuthUrlError, formatAuthError, sanitizeRedirectPath } from "@/li
 
 const LandingSearchSchema = z.object({
   redirect: z.string().optional().catch(undefined),
+  authError: z.string().max(300).optional().catch(undefined),
 });
 
 export const Route = createFileRoute("/")({
@@ -42,7 +43,7 @@ type FieldErrors = {
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function Landing() {
-  const { redirect: rawRedirect } = Route.useSearch();
+  const { redirect: rawRedirect, authError: searchAuthError } = Route.useSearch();
   const redirectTarget = sanitizeRedirectPath(rawRedirect);
   const navigate = useNavigate();
   const logLogin = useServerFn(recordLogin);
@@ -54,19 +55,33 @@ function Landing() {
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
   const [resending, setResending] = useState(false);
-  const [errors, setErrors] = useState<FieldErrors>({});
+  const [errors, setErrors] = useState<FieldErrors>(() =>
+    searchAuthError ? { form: searchAuthError } : {},
+  );
   const [notice, setNotice] = useState<string | null>(null);
   const [showResendVerification, setShowResendVerification] = useState(false);
 
   const submittingRef = useRef(false);
   const loggedLoginRef = useRef(false);
+  const surfacedAuthErrorRef = useRef<string | null>(null);
 
   useEffect(() => {
     let mounted = true;
 
     const urlError = extractAuthUrlError(window.location.search, window.location.hash);
-    if (urlError) {
-      toast.error(formatAuthError(urlError));
+    const incomingError = urlError ? formatAuthError(urlError) : searchAuthError || null;
+    if (incomingError && surfacedAuthErrorRef.current !== incomingError) {
+      surfacedAuthErrorRef.current = incomingError;
+      setErrors((prev) => ({ ...prev, form: incomingError }));
+      toast.error(incomingError);
+      // Clean transient error params from URL so refreshing doesn't replay the banner
+      if (searchAuthError || urlError) {
+        navigate({
+          to: "/",
+          search: rawRedirect ? { redirect: sanitizeRedirectPath(rawRedirect) } : {},
+          replace: true,
+        });
+      }
     }
 
     supabase.auth.getSession().then(({ data }) => {
@@ -99,7 +114,7 @@ function Landing() {
       mounted = false;
       sub.subscription.unsubscribe();
     };
-  }, [navigate, logLogin, redirectTarget]);
+  }, [navigate, logLogin, redirectTarget, rawRedirect, searchAuthError]);
 
   const switchMode = (nextMode: AuthMode) => {
     setMode(nextMode);

@@ -11,6 +11,11 @@ export function sanitizeRedirectPath(target?: string | null): string {
   try {
     const parsed = new URL(trimmed, "https://curo.local");
     if (parsed.origin !== "https://curo.local") return "/home";
+    // Strip transient OAuth callback error params so redirect targets stay clean
+    parsed.searchParams.delete("error");
+    parsed.searchParams.delete("error_description");
+    parsed.searchParams.delete("error_code");
+    parsed.searchParams.delete("code");
     const normalized = `${parsed.pathname}${parsed.search}${parsed.hash}`;
     if (normalized === "/" || normalized.startsWith("/reset-password")) return "/home";
     return normalized;
@@ -20,18 +25,30 @@ export function sanitizeRedirectPath(target?: string | null): string {
 }
 
 export function hasAuthCallbackParams(search: string, hash: string): boolean {
-  const s = search || "";
-  const h = hash || "";
-  return (
-    /[?&]code=/.test(s) ||
-    /[#&]access_token=/.test(h) ||
-    /[#&]refresh_token=/.test(h) ||
-    /[#&]type=(?:recovery|signup|magiclink|invite)/.test(h)
-  );
+  const rawSearch = (search || "").replace(/^\?/, "");
+  const rawHash = (hash || "").replace(/^#/, "");
+  for (const raw of [rawSearch, rawHash]) {
+    if (!raw) continue;
+    const params = new URLSearchParams(raw);
+    if (
+      params.has("code") ||
+      params.has("access_token") ||
+      params.has("refresh_token") ||
+      params.has("error") ||
+      params.has("error_description")
+    ) {
+      return true;
+    }
+    const type = params.get("type");
+    if (type === "recovery" || type === "signup" || type === "magiclink" || type === "invite") {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function extractAuthUrlError(search: string, hash: string): string | null {
-  for (const raw of [search.replace(/^\?/, ""), hash.replace(/^#/, "")]) {
+  for (const raw of [(search || "").replace(/^\?/, ""), (hash || "").replace(/^#/, "")]) {
     if (!raw) continue;
     const params = new URLSearchParams(raw);
     const desc = params.get("error_description");
@@ -54,6 +71,16 @@ export function formatAuthError(err: unknown): string {
 
   const lower = raw.toLowerCase();
 
+  if (
+    lower.includes("access_denied") ||
+    lower.includes("access denied") ||
+    lower.includes("user cancelled") ||
+    lower.includes("user canceled") ||
+    lower.includes("cancelled") ||
+    lower.includes("canceled")
+  ) {
+    return "Sign-in was cancelled. You can try again whenever you're ready.";
+  }
   if (lower.includes("invalid login credentials")) {
     return "Incorrect email or password. Please double-check and try again.";
   }
@@ -78,6 +105,9 @@ export function formatAuthError(err: unknown): string {
   }
   if (lower.includes("provider is not enabled")) {
     return "Google sign-in is not enabled in Supabase Auth yet.";
+  }
+  if (lower.includes("server_error") || lower.includes("temporarily_unavailable")) {
+    return "The authentication provider had a temporary hiccup. Please try signing in again.";
   }
 
   return raw || "Something went wrong. Please try again.";

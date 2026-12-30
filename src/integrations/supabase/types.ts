@@ -8,6 +8,56 @@ export type Database = {
   };
   public: {
     Tables: {
+      chat_requests: {
+        Row: {
+          assistant_message_id: string | null;
+          conversation_id: string;
+          created_at: string;
+          error_message: string | null;
+          model: string | null;
+          reply: string | null;
+          request_id: string;
+          status: string;
+          updated_at: string;
+          user_id: string;
+          user_message_id: string | null;
+        };
+        Insert: {
+          assistant_message_id?: string | null;
+          conversation_id: string;
+          created_at?: string;
+          error_message?: string | null;
+          model?: string | null;
+          reply?: string | null;
+          request_id: string;
+          status: string;
+          updated_at?: string;
+          user_id: string;
+          user_message_id?: string | null;
+        };
+        Update: {
+          assistant_message_id?: string | null;
+          conversation_id?: string;
+          created_at?: string;
+          error_message?: string | null;
+          model?: string | null;
+          reply?: string | null;
+          request_id?: string;
+          status?: string;
+          updated_at?: string;
+          user_id?: string;
+          user_message_id?: string | null;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "chat_requests_conversation_id_fkey";
+            columns: ["conversation_id"];
+            isOneToOne: false;
+            referencedRelation: "conversations";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
       conversations: {
         Row: {
           category: string | null;
@@ -79,6 +129,7 @@ export type Database = {
       };
       messages: {
         Row: {
+          client_request_id: string | null;
           content: string;
           conversation_id: string;
           created_at: string;
@@ -87,6 +138,7 @@ export type Database = {
           user_id: string;
         };
         Insert: {
+          client_request_id?: string | null;
           content: string;
           conversation_id: string;
           created_at?: string;
@@ -95,6 +147,7 @@ export type Database = {
           user_id: string;
         };
         Update: {
+          client_request_id?: string | null;
           content?: string;
           conversation_id?: string;
           created_at?: string;

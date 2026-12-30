@@ -76,6 +76,7 @@ export function useVoiceLoop({ robot, onUserUtterance, onPartial, silenceMs = 14
   const wantsListenRef = useRef(false);
   const activeSessionRef = useRef(false);
   const consecutiveErrorsRef = useRef(0);
+  const speakSeqRef = useRef(0);
 
   // Keep latest callbacks in refs so recognition handlers never hold stale closures.
   const onUserUtteranceRef = useRef(onUserUtterance);
@@ -301,17 +302,21 @@ export function useVoiceLoop({ robot, onUserUtterance, onPartial, silenceMs = 14
       const player = playerRef.current;
       if (!player || !text.trim()) return;
       stopListening();
+      const seq = ++speakSeqRef.current;
       setSpeaking(true);
       try {
         await player.play(text);
       } finally {
-        setSpeaking(false);
+        if (speakSeqRef.current === seq) {
+          setSpeaking(false);
+        }
       }
     },
     [stopListening],
   );
 
   const cancelSpeech = useCallback(() => {
+    speakSeqRef.current += 1;
     playerRef.current?.cancel();
     setSpeaking(false);
   }, []);

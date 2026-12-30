@@ -29,6 +29,7 @@ type Msg = {
   role: "user" | "assistant" | "system";
   content: string;
   created_at: string;
+  requestId?: string;
   status?: "sending" | "failed";
   error?: string;
 };
@@ -97,7 +98,10 @@ function ChatPage() {
   );
 
   const transmitMessage = useCallback(
-    async (rawText: string, opts?: { retryMessageId?: string; resumeVoiceAfter?: boolean }) => {
+    async (
+      rawText: string,
+      opts?: { retryMessageId?: string; requestId?: string; resumeVoiceAfter?: boolean },
+    ) => {
       const text = rawText.trim();
       if (!text || sendingRef.current || ending) return;
 
@@ -107,10 +111,15 @@ function ChatPage() {
       setThinking(true);
 
       const tempId = opts?.retryMessageId ?? crypto.randomUUID();
+      const requestId = opts?.requestId ?? crypto.randomUUID();
+
       if (opts?.retryMessageId) {
-        // Retry in place — never create a duplicate user message bubble
+        // Retry in place — reuse the exact same requestId so the server deduplicates
+        // even if the previous HTTP response was lost after committing to Supabase.
         setMessages((prev) =>
-          prev.map((m) => (m.id === tempId ? { ...m, status: "sending", error: undefined } : m)),
+          prev.map((m) =>
+            m.id === tempId ? { ...m, requestId, status: "sending", error: undefined } : m,
+          ),
         );
       } else {
         setMessages((prev) => [
@@ -120,30 +129,37 @@ function ChatPage() {
             role: "user",
             content: text,
             created_at: new Date().toISOString(),
+            requestId,
             status: "sending",
           },
         ]);
       }
 
       try {
-        const res = await send({ data: { conversationId, userText: text } });
+        const res = await send({ data: { conversationId, userText: text, requestId } });
         setThinking(false);
         setPendingAssistant(res.reply);
         setMessages((prev) => {
+          const resolvedUserId = res.userMessage?.id ?? tempId;
+          const resolvedAssistantId = res.assistantMessage?.id ?? crypto.randomUUID();
           const updated = prev.map((m) =>
             m.id === tempId
               ? {
-                  id: res.userMessage?.id ?? m.id,
+                  id: resolvedUserId,
                   role: "user" as const,
                   content: res.userMessage?.content ?? m.content,
                   created_at: res.userMessage?.created_at ?? m.created_at,
+                  requestId,
                 }
               : m,
           );
+          if (updated.some((m) => m.id === resolvedAssistantId)) {
+            return updated;
+          }
           return [
             ...updated,
             {
-              id: res.assistantMessage?.id ?? crypto.randomUUID(),
+              id: resolvedAssistantId,
               role: "assistant" as const,
               content: res.reply,
               created_at: res.assistantMessage?.created_at ?? new Date().toISOString(),
@@ -162,7 +178,9 @@ function ChatPage() {
         setPendingAssistant("");
         setLastError(message);
         setMessages((prev) =>
-          prev.map((m) => (m.id === tempId ? { ...m, status: "failed", error: message } : m)),
+          prev.map((m) =>
+            m.id === tempId ? { ...m, requestId, status: "failed", error: message } : m,
+          ),
         );
         toast.error(message);
       } finally {
@@ -487,6 +505,7 @@ function ChatPage() {
                     onClick={() =>
                       void transmitMessage(m.content, {
                         retryMessageId: m.id,
+                        requestId: m.requestId,
                         resumeVoiceAfter: false,
                       })
                     }

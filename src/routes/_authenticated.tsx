@@ -24,8 +24,22 @@ import {
 export const Route = createFileRoute("/_authenticated")({
   beforeLoad: async ({ location }) => {
     // Only check client-side Supabase localStorage session in browser;
-    // allow OAuth / PKCE callback URLs through so Supabase can exchange the code.
+    // surface OAuth errors cleanly and allow valid OAuth / PKCE callback URLs through.
     if (typeof window === "undefined") return;
+
+    const urlError = extractAuthUrlError(window.location.search, window.location.hash);
+    if (urlError) {
+      const target = sanitizeRedirectPath(location.href);
+      throw redirect({
+        to: "/",
+        search: {
+          ...(target !== "/home" ? { redirect: target } : {}),
+          authError: formatAuthError(urlError),
+        },
+        replace: true,
+      });
+    }
+
     if (hasAuthCallbackParams(window.location.search, window.location.hash)) return;
 
     const { data } = await supabase.auth.getSession();
@@ -58,23 +72,29 @@ function AuthLayout() {
     const isCallback = hasAuthCallbackParams(window.location.search, window.location.hash);
     const urlError = extractAuthUrlError(window.location.search, window.location.hash);
 
-    if (urlError) {
-      toast.error(formatAuthError(urlError));
-    }
-    if (isCallback) {
-      setIsExchangingCallback(true);
-    }
-
-    const redirectToLogin = () => {
+    const redirectToLogin = (authErrorMessage?: string) => {
       if (!mountedRef.current || redirectedRef.current) return;
       redirectedRef.current = true;
       const intended = intendedPathRef.current;
       navigate({
         to: "/",
-        search: intended !== "/home" ? { redirect: intended } : {},
+        search: {
+          ...(intended !== "/home" ? { redirect: intended } : {}),
+          ...(authErrorMessage ? { authError: authErrorMessage } : {}),
+        },
         replace: true,
       });
     };
+
+    if (urlError) {
+      redirectToLogin(formatAuthError(urlError));
+      return () => {
+        mountedRef.current = false;
+      };
+    }
+    if (isCallback) {
+      setIsExchangingCallback(true);
+    }
 
     const markReady = (sessionEmail: string | null, accessToken?: string) => {
       if (!mountedRef.current) return;

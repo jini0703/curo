@@ -1,13 +1,16 @@
+import crypto from "node:crypto";
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { systemPromptFor, openingLine } from "./prompts";
+import { openingLine } from "./prompts";
 import {
   createGroqChatCompletion,
   GroqServiceError,
   parseJsonFromModelOutput,
 } from "./groq.server";
 import { analyzeUserSpeech } from "./speech-stats";
+import { enforceChatRateLimit, enforceSummaryRateLimit } from "./rate-limit.server";
+import { createSupabaseChatTurnStore, executeIdempotentChatTurn } from "./chat-turn.server";
 
 const ModeEnum = z.enum(["interview", "companion"]);
 const RobotEnum = z.enum(["aria", "leo"]);
@@ -59,7 +62,6 @@ export const createConversation = createServerFn({ method: "POST" })
 
     if (msgError) {
       console.error("[createConversation] insert opening message failed:", msgError.message);
-      // Clean up orphaned conversation without opening greeting
       await supabase.from("conversations").delete().eq("id", conv.id).eq("user_id", userId);
       throw new Error("Could not initialize conversation greeting. Please try again.");
     }
@@ -148,110 +150,29 @@ export const sendMessage = createServerFn({ method: "POST" })
     z.object({
       conversationId: z.string().uuid(),
       userText: z.string().trim().min(1, "Message cannot be empty").max(4000),
+      requestId: z.string().uuid().optional(),
     }).parse,
   )
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
 
-    const { data: conv, error: ce } = await supabase
-      .from("conversations")
-      .select("id, mode, robot, category, subcategory, tone")
-      .eq("id", data.conversationId)
-      .eq("user_id", userId)
-      .maybeSingle();
-
-    if (ce) {
-      console.error("[sendMessage] fetch conversation failed:", ce.message);
-      throw new Error("Could not verify conversation.");
-    }
-    if (!conv) throw new Error("Conversation not found");
-
-    // Fetch the most recent 40 messages (descending then reversed) so long conversations retain recent context.
-    const { data: recentHistory, error: he } = await supabase
-      .from("messages")
-      .select("role, content")
-      .eq("conversation_id", conv.id)
-      .eq("user_id", userId)
-      .order("created_at", { ascending: false })
-      .limit(40);
-
-    if (he) {
-      console.error("[sendMessage] fetch history failed:", he.message);
-      throw new Error("Could not load conversation history.");
+    const rate = enforceChatRateLimit(userId);
+    if (!rate.allowed) {
+      throw new Error(
+        `You're sending messages a little too fast. Please wait ${rate.retryAfterSec}s and try again.`,
+      );
     }
 
-    const chronologicalHistory = [...(recentHistory ?? [])].reverse();
-    const system = systemPromptFor({
-      mode: conv.mode as "interview" | "companion",
-      robot: conv.robot as "aria" | "leo",
-      category: conv.category,
-      subcategory: conv.subcategory,
-      tone: conv.tone,
+    const requestId = data.requestId ?? crypto.randomUUID();
+    const store = createSupabaseChatTurnStore(supabase);
+
+    return executeIdempotentChatTurn({
+      store,
+      userId,
+      conversationId: data.conversationId,
+      userText: data.userText,
+      requestId,
     });
-
-    // Call Groq BEFORE inserting into DB so a failed AI call never corrupts the
-    // conversation or creates duplicate user messages on retry.
-    let reply: string;
-    let usedModel: string;
-    try {
-      const completion = await createGroqChatCompletion({
-        messages: [
-          { role: "system", content: system },
-          ...chronologicalHistory
-            .filter((m) => m.role === "user" || m.role === "assistant")
-            .map((m) => ({
-              role: (m.role === "assistant" ? "assistant" : "user") as "assistant" | "user",
-              content: m.content,
-            })),
-          { role: "user", content: data.userText },
-        ],
-        temperature: 0.8,
-        maxCompletionTokens: 1024,
-        reasoningEffort: "low",
-      });
-      reply = completion.content;
-      usedModel = completion.model;
-    } catch (err) {
-      if (err instanceof GroqServiceError) {
-        throw new Error(err.message);
-      }
-      throw new Error("The AI companion hit a snag. Please retry your message.");
-    }
-
-    // Atomically insert both user and assistant messages with deterministic timestamps.
-    const now = Date.now();
-    const userCreatedAt = new Date(now).toISOString();
-    const assistantCreatedAt = new Date(now + 1).toISOString();
-
-    const { data: inserted, error: insertError } = await supabase
-      .from("messages")
-      .insert([
-        {
-          conversation_id: conv.id,
-          user_id: userId,
-          role: "user" as const,
-          content: data.userText,
-          created_at: userCreatedAt,
-        },
-        {
-          conversation_id: conv.id,
-          user_id: userId,
-          role: "assistant" as const,
-          content: reply,
-          created_at: assistantCreatedAt,
-        },
-      ])
-      .select("id, role, content, created_at");
-
-    if (insertError) {
-      console.error("[sendMessage] persist turn failed:", insertError.message);
-      throw new Error("Got a response, but could not save the message. Please try again.");
-    }
-
-    const userMessage = inserted?.find((m) => m.role === "user") ?? null;
-    const assistantMessage = inserted?.find((m) => m.role === "assistant") ?? null;
-
-    return { reply, model: usedModel, userMessage, assistantMessage };
   });
 
 export const endConversation = createServerFn({ method: "POST" })
@@ -302,50 +223,55 @@ export const endConversation = createServerFn({ method: "POST" })
     let summaryWarning: string | null = null;
 
     if (msgs && msgs.length > 1 && userMsgs.length > 0) {
-      const transcript = msgs
-        .slice(-30)
-        .map((m) => `${m.role === "assistant" ? "ROBOT" : "USER"}: ${m.content}`)
-        .join("\n");
-      const isInterview = conv.mode === "interview";
-      const analystSystem = isInterview
-        ? `You are a senior interview coach. Analyze the candidate's performance. Be warm but honest.
+      const rate = enforceSummaryRateLimit(userId);
+      if (!rate.allowed) {
+        summaryWarning = `Session saved, but AI summary is rate-limited right now. Try again in ${rate.retryAfterSec}s.`;
+      } else {
+        const transcript = msgs
+          .slice(-30)
+          .map((m) => `${m.role === "assistant" ? "ROBOT" : "USER"}: ${m.content}`)
+          .join("\n");
+        const isInterview = conv.mode === "interview";
+        const analystSystem = isInterview
+          ? `You are a senior interview coach. Analyze the candidate's performance. Be warm but honest.
 Return STRICT JSON: {"score": 0-100, "summary": "<3-5 sentences: strengths, gaps, one piece of actionable advice>"}`
-        : `You are a warm wellbeing companion reviewing a chat.
+          : `You are a warm wellbeing companion reviewing a chat.
 Return STRICT JSON: {"score": 0-100 (mood/openness score), "summary": "<3-5 sentences: emotional themes, what showed up, one gentle next step>"}`;
 
-      try {
-        const completion = await createGroqChatCompletion({
-          messages: [
-            { role: "system", content: analystSystem },
-            {
-              role: "user",
-              content: `Stats: ${JSON.stringify(stats)}\n\nTranscript:\n${transcript}\n\nReturn only valid JSON with keys "score" and "summary".`,
-            },
-          ],
-          temperature: 0.35,
-          maxCompletionTokens: 800,
-          reasoningEffort: "low",
-          responseFormatJson: true,
-        });
+        try {
+          const completion = await createGroqChatCompletion({
+            messages: [
+              { role: "system", content: analystSystem },
+              {
+                role: "user",
+                content: `Stats: ${JSON.stringify(stats)}\n\nTranscript:\n${transcript}\n\nReturn only valid JSON with keys "score" and "summary".`,
+              },
+            ],
+            temperature: 0.35,
+            maxCompletionTokens: 800,
+            reasoningEffort: "low",
+            responseFormatJson: true,
+          });
 
-        const parsed = parseJsonFromModelOutput<{ score?: unknown; summary?: unknown }>(
-          completion.content,
-        );
+          const parsed = parseJsonFromModelOutput<{ score?: unknown; summary?: unknown }>(
+            completion.content,
+          );
 
-        if (parsed) {
-          if (typeof parsed.score === "number" && Number.isFinite(parsed.score)) {
-            score = Math.max(0, Math.min(100, Math.round(parsed.score)));
+          if (parsed) {
+            if (typeof parsed.score === "number" && Number.isFinite(parsed.score)) {
+              score = Math.max(0, Math.min(100, Math.round(parsed.score)));
+            }
+            if (typeof parsed.summary === "string" && parsed.summary.trim()) {
+              summary = parsed.summary.trim().slice(0, 1200);
+            }
           }
-          if (typeof parsed.summary === "string" && parsed.summary.trim()) {
-            summary = parsed.summary.trim().slice(0, 1200);
-          }
+        } catch (err) {
+          summaryWarning =
+            err instanceof GroqServiceError
+              ? err.message
+              : "Session saved, but AI summary could not be generated right now.";
+          console.warn("[endConversation] summary generation skipped:", summaryWarning);
         }
-      } catch (err) {
-        summaryWarning =
-          err instanceof GroqServiceError
-            ? err.message
-            : "Session saved, but AI summary could not be generated right now.";
-        console.warn("[endConversation] summary generation skipped:", summaryWarning);
       }
     }
 
