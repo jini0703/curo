@@ -1,4 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 import { useServerFn } from "@tanstack/react-start";
@@ -10,6 +11,7 @@ import {
   INTERVIEW_TONES,
 } from "@/lib/curo/topics";
 import { createConversation } from "@/lib/curo/chat.functions";
+import { invalidateConversationsCache } from "@/lib/curo/query-keys";
 import type { RobotId } from "@/components/curo/RobotAvatar";
 
 const SearchSchema = z.object({
@@ -31,6 +33,7 @@ export const Route = createFileRoute("/_authenticated/setup")({
 function Setup() {
   const { mode, robot: initialRobot } = Route.useSearch();
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const create = useServerFn(createConversation);
 
   const tree = mode === "interview" ? INTERVIEW_CATEGORIES : COMPANION_CATEGORIES;
@@ -75,6 +78,7 @@ function Setup() {
           tone,
         },
       });
+      void invalidateConversationsCache(qc).catch(() => {});
       navigate({ to: "/chat/$conversationId", params: { conversationId: res.conversationId } });
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Could not start session");

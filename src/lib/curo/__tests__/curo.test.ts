@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
+import { QueryClient } from "@tanstack/react-query";
 
 import {
   clearGroqModelCache,
@@ -20,6 +21,7 @@ import {
 } from "../auth-utils.ts";
 import { analyzeUserSpeech } from "../speech-stats.ts";
 import { openingLine, systemPromptFor } from "../prompts.ts";
+import { CONVERSATIONS_QUERY_KEY, invalidateConversationsCache } from "../query-keys.ts";
 
 describe("Groq service (groq.server.ts)", () => {
   const originalKey = process.env.GROQ_API_KEY;
@@ -270,5 +272,50 @@ describe("Speech stats & companion prompts", () => {
     assert.match(leoCompanion, /emotional companion mode/i);
     assert.match(openingLine("aria", "companion"), /ARIA/);
     assert.match(openingLine("leo", "interview", "Tech"), /LEO/);
+  });
+});
+
+describe("Setup-to-history conversations query cache invalidation", () => {
+  it("refreshes an inactive cached conversations query immediately after session creation", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { staleTime: 60_000, gcTime: 60_000 } },
+    });
+
+    const serverConversations = [{ id: "conv-1", title: "Initial Session" }];
+    let fetchCount = 0;
+
+    // 1. Simulate visiting /history before /setup, populating the cache.
+    const initial = await qc.fetchQuery({
+      queryKey: CONVERSATIONS_QUERY_KEY,
+      queryFn: async () => {
+        fetchCount += 1;
+        return { conversations: [...serverConversations] };
+      },
+    });
+    assert.equal(fetchCount, 1);
+    assert.equal(initial.conversations.length, 1);
+
+    // 2. Simulate /setup creating a new conversation while /history is unmounted (inactive query).
+    serverConversations.unshift({ id: "conv-2", title: "New Setup Session" });
+    await invalidateConversationsCache(qc);
+
+    // 3. Cached history data must already include the newly created session without a full reload.
+    assert.equal(fetchCount, 2);
+    const cached = qc.getQueryData<{ conversations: Array<{ id: string; title: string }> }>(
+      CONVERSATIONS_QUERY_KEY,
+    );
+    assert.deepEqual(
+      cached?.conversations.map((c) => c.id),
+      ["conv-2", "conv-1"],
+    );
+
+    qc.clear();
+  });
+
+  it("is a safe no-op when the conversations query has not been loaded yet", async () => {
+    const qc = new QueryClient();
+    await assert.doesNotReject(() => invalidateConversationsCache(qc));
+    assert.equal(qc.getQueryData(CONVERSATIONS_QUERY_KEY), undefined);
+    qc.clear();
   });
 });

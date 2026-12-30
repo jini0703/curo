@@ -10,6 +10,7 @@ import {
   listConversations,
   listLoginHistory,
 } from "@/lib/curo/chat.functions";
+import { CONVERSATIONS_QUERY_KEY, invalidateConversationsCache } from "@/lib/curo/query-keys";
 import { formatUserAgent } from "@/lib/curo/auth-utils";
 import {
   AlertDialog,
@@ -47,7 +48,7 @@ function HistoryPage() {
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [exportingId, setExportingId] = useState<string | null>(null);
 
-  const conv = useQuery({ queryKey: ["conversations"], queryFn: () => list() });
+  const conv = useQuery({ queryKey: CONVERSATIONS_QUERY_KEY, queryFn: () => list() });
   const logs = useQuery({ queryKey: ["logins"], queryFn: () => logins() });
 
   const confirmDelete = async () => {
@@ -56,7 +57,7 @@ function HistoryPage() {
     setDeletingId(id);
     try {
       await del({ data: { id } });
-      await qc.invalidateQueries({ queryKey: ["conversations"] });
+      await invalidateConversationsCache(qc);
       toast.success("Conversation deleted");
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Could not delete conversation");

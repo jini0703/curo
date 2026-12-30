@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { endConversation, getConversation, sendMessage } from "@/lib/curo/chat.functions";
+import { invalidateConversationsCache } from "@/lib/curo/query-keys";
 import { RobotAvatar, type RobotId, type RobotState } from "@/components/curo/RobotAvatar";
 import { useVoiceLoop } from "@/hooks/use-voice-loop";
 
@@ -280,7 +281,7 @@ function ChatPage() {
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Could not save session summary.");
     } finally {
-      qc.invalidateQueries({ queryKey: ["conversations"] });
+      void invalidateConversationsCache(qc).catch(() => {});
       navigate({ to: "/history" });
     }
   };
