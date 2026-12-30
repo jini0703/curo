@@ -2,6 +2,12 @@ import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { systemPromptFor, openingLine } from "./prompts";
+import {
+  createGroqChatCompletion,
+  GroqServiceError,
+  parseJsonFromModelOutput,
+} from "./groq.server";
+import { analyzeUserSpeech } from "./speech-stats";
 
 const ModeEnum = z.enum(["interview", "companion"]);
 const RobotEnum = z.enum(["aria", "leo"]);
@@ -12,9 +18,9 @@ export const createConversation = createServerFn({ method: "POST" })
     z.object({
       mode: ModeEnum,
       robot: RobotEnum,
-      category: z.string().min(1).max(120).nullable().optional(),
-      subcategory: z.string().min(1).max(120).nullable().optional(),
-      tone: z.string().min(1).max(60).nullable().optional(),
+      category: z.string().trim().min(1).max(120).nullable().optional(),
+      subcategory: z.string().trim().min(1).max(120).nullable().optional(),
+      tone: z.string().trim().min(1).max(60).nullable().optional(),
     }).parse,
   )
   .handler(async ({ data, context }) => {
@@ -23,6 +29,7 @@ export const createConversation = createServerFn({ method: "POST" })
       data.mode === "interview"
         ? `${data.category ?? "Interview"}${data.subcategory ? " · " + data.subcategory : ""}`
         : `${data.category ?? "Companion chat"}${data.subcategory ? " · " + data.subcategory : ""}`;
+
     const { data: conv, error } = await supabase
       .from("conversations")
       .insert({
@@ -34,17 +41,28 @@ export const createConversation = createServerFn({ method: "POST" })
         tone: data.tone ?? null,
         title,
       })
-      .select()
+      .select("id")
       .single();
-    if (error) throw new Error(error.message);
+
+    if (error || !conv) {
+      console.error("[createConversation] insert conversation failed:", error?.message);
+      throw new Error("Could not start a new conversation. Please try again.");
+    }
 
     const opening = openingLine(data.robot, data.mode, data.category ?? null);
-    await supabase.from("messages").insert({
+    const { error: msgError } = await supabase.from("messages").insert({
       conversation_id: conv.id,
       user_id: userId,
       role: "assistant",
       content: opening,
     });
+
+    if (msgError) {
+      console.error("[createConversation] insert opening message failed:", msgError.message);
+      // Clean up orphaned conversation without opening greeting
+      await supabase.from("conversations").delete().eq("id", conv.id).eq("user_id", userId);
+      throw new Error("Could not initialize conversation greeting. Please try again.");
+    }
 
     return { conversationId: conv.id, opening };
   });
@@ -52,13 +70,20 @@ export const createConversation = createServerFn({ method: "POST" })
 export const listConversations = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { supabase } = context;
+    const { supabase, userId } = context;
     const { data, error } = await supabase
       .from("conversations")
-      .select("id, mode, robot, category, subcategory, tone, title, summary, score, started_at, ended_at, duration_s")
+      .select(
+        "id, mode, robot, category, subcategory, tone, title, summary, score, started_at, ended_at, duration_s",
+      )
+      .eq("user_id", userId)
       .order("started_at", { ascending: false })
       .limit(100);
-    if (error) throw new Error(error.message);
+
+    if (error) {
+      console.error("[listConversations] failed:", error.message);
+      throw new Error("Could not load your conversations. Please try again.");
+    }
     return { conversations: data ?? [] };
   });
 
@@ -66,20 +91,31 @@ export const getConversation = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .inputValidator(z.object({ id: z.string().uuid() }).parse)
   .handler(async ({ data, context }) => {
-    const { supabase } = context;
+    const { supabase, userId } = context;
     const { data: conv, error: ce } = await supabase
       .from("conversations")
       .select("*")
       .eq("id", data.id)
+      .eq("user_id", userId)
       .maybeSingle();
-    if (ce) throw new Error(ce.message);
+
+    if (ce) {
+      console.error("[getConversation] fetch conversation failed:", ce.message);
+      throw new Error("Could not load this conversation.");
+    }
     if (!conv) throw new Error("Conversation not found");
+
     const { data: msgs, error: me } = await supabase
       .from("messages")
       .select("id, role, content, created_at")
       .eq("conversation_id", data.id)
+      .eq("user_id", userId)
       .order("created_at", { ascending: true });
-    if (me) throw new Error(me.message);
+
+    if (me) {
+      console.error("[getConversation] fetch messages failed:", me.message);
+      throw new Error("Could not load conversation messages.");
+    }
     return { conversation: conv, messages: msgs ?? [] };
   });
 
@@ -87,9 +123,22 @@ export const deleteConversation = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator(z.object({ id: z.string().uuid() }).parse)
   .handler(async ({ data, context }) => {
-    const { supabase } = context;
-    const { error } = await supabase.from("conversations").delete().eq("id", data.id);
-    if (error) throw new Error(error.message);
+    const { supabase, userId } = context;
+    const { data: deleted, error } = await supabase
+      .from("conversations")
+      .delete()
+      .eq("id", data.id)
+      .eq("user_id", userId)
+      .select("id")
+      .maybeSingle();
+
+    if (error) {
+      console.error("[deleteConversation] failed:", error.message);
+      throw new Error("Could not delete conversation. Please try again.");
+    }
+    if (!deleted) {
+      throw new Error("Conversation not found");
+    }
     return { ok: true };
   });
 
@@ -98,7 +147,7 @@ export const sendMessage = createServerFn({ method: "POST" })
   .inputValidator(
     z.object({
       conversationId: z.string().uuid(),
-      userText: z.string().min(1).max(4000),
+      userText: z.string().trim().min(1, "Message cannot be empty").max(4000),
     }).parse,
   )
   .handler(async ({ data, context }) => {
@@ -108,26 +157,30 @@ export const sendMessage = createServerFn({ method: "POST" })
       .from("conversations")
       .select("id, mode, robot, category, subcategory, tone")
       .eq("id", data.conversationId)
+      .eq("user_id", userId)
       .maybeSingle();
-    if (ce || !conv) throw new Error("Conversation not found");
 
-    await supabase.from("messages").insert({
-      conversation_id: conv.id,
-      user_id: userId,
-      role: "user",
-      content: data.userText,
-    });
+    if (ce) {
+      console.error("[sendMessage] fetch conversation failed:", ce.message);
+      throw new Error("Could not verify conversation.");
+    }
+    if (!conv) throw new Error("Conversation not found");
 
-    const { data: history } = await supabase
+    // Fetch the most recent 40 messages (descending then reversed) so long conversations retain recent context.
+    const { data: recentHistory, error: he } = await supabase
       .from("messages")
       .select("role, content")
       .eq("conversation_id", conv.id)
-      .order("created_at", { ascending: true })
+      .eq("user_id", userId)
+      .order("created_at", { ascending: false })
       .limit(40);
 
-    const apiKey = process.env.GROQ_API_KEY;
-    if (!apiKey) throw new Error("GROQ_API_KEY missing");
+    if (he) {
+      console.error("[sendMessage] fetch history failed:", he.message);
+      throw new Error("Could not load conversation history.");
+    }
 
+    const chronologicalHistory = [...(recentHistory ?? [])].reverse();
     const system = systemPromptFor({
       mode: conv.mode as "interview" | "companion",
       robot: conv.robot as "aria" | "leo",
@@ -136,98 +189,119 @@ export const sendMessage = createServerFn({ method: "POST" })
       tone: conv.tone,
     });
 
-    const res = await fetch(
-      "https://api.groq.com/openai/v1/chat/completions",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: "llama-3.1-8b-instant",
-          messages: [
-            {
-              role: "system",
-              content: system,
-            },
-            ...(history ?? []).map((m) => ({
-              role: m.role === "assistant" ? "assistant" : "user",
+    // Call Groq BEFORE inserting into DB so a failed AI call never corrupts the
+    // conversation or creates duplicate user messages on retry.
+    let reply: string;
+    let usedModel: string;
+    try {
+      const completion = await createGroqChatCompletion({
+        messages: [
+          { role: "system", content: system },
+          ...chronologicalHistory
+            .filter((m) => m.role === "user" || m.role === "assistant")
+            .map((m) => ({
+              role: (m.role === "assistant" ? "assistant" : "user") as "assistant" | "user",
               content: m.content,
             })),
-          ],
-          temperature: 0.8,
-        }),
+          { role: "user", content: data.userText },
+        ],
+        temperature: 0.8,
+        maxCompletionTokens: 1024,
+        reasoningEffort: "low",
+      });
+      reply = completion.content;
+      usedModel = completion.model;
+    } catch (err) {
+      if (err instanceof GroqServiceError) {
+        throw new Error(err.message);
       }
-    );
-
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`Groq error ${res.status}: ${text.slice(0, 200)}`);
+      throw new Error("The AI companion hit a snag. Please retry your message.");
     }
 
-    const json = await res.json();
+    // Atomically insert both user and assistant messages with deterministic timestamps.
+    const now = Date.now();
+    const userCreatedAt = new Date(now).toISOString();
+    const assistantCreatedAt = new Date(now + 1).toISOString();
 
-    const reply =
-      json?.choices?.[0]?.message?.content?.trim() || "…";
+    const { data: inserted, error: insertError } = await supabase
+      .from("messages")
+      .insert([
+        {
+          conversation_id: conv.id,
+          user_id: userId,
+          role: "user" as const,
+          content: data.userText,
+          created_at: userCreatedAt,
+        },
+        {
+          conversation_id: conv.id,
+          user_id: userId,
+          role: "assistant" as const,
+          content: reply,
+          created_at: assistantCreatedAt,
+        },
+      ])
+      .select("id, role, content, created_at");
 
-    await supabase.from("messages").insert({
-      conversation_id: conv.id,
-      user_id: userId,
-      role: "assistant",
-      content: reply,
-    });
+    if (insertError) {
+      console.error("[sendMessage] persist turn failed:", insertError.message);
+      throw new Error("Got a response, but could not save the message. Please try again.");
+    }
 
-    return { reply };
+    const userMessage = inserted?.find((m) => m.role === "user") ?? null;
+    const assistantMessage = inserted?.find((m) => m.role === "assistant") ?? null;
+
+    return { reply, model: usedModel, userMessage, assistantMessage };
   });
-
-const FILLERS = ["um", "uh", "like", "you know", "sort of", "kind of", "basically", "literally", "actually", "i mean", "right"];
-
-function analyzeUserSpeech(userMessages: string[], durationS: number) {
-  const joined = userMessages.join(" ").toLowerCase();
-  const words = joined.split(/\s+/).filter(Boolean);
-  const wordCount = words.length;
-  let fillerCount = 0;
-  for (const f of FILLERS) {
-    const re = new RegExp(`\\b${f.replace(/ /g, "\\s+")}\\b`, "g");
-    fillerCount += (joined.match(re) ?? []).length;
-  }
-  const minutes = Math.max(durationS / 60, 0.1);
-  const wpm = Math.round(wordCount / minutes);
-  return { wordCount, fillerCount, wpm, turns: userMessages.length };
-}
 
 export const endConversation = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator(
     z.object({
       id: z.string().uuid(),
-      durationS: z.number().int().min(0).max(60 * 60 * 6),
+      durationS: z
+        .number()
+        .int()
+        .min(0)
+        .max(60 * 60 * 6),
     }).parse,
   )
   .handler(async ({ data, context }) => {
-    const { supabase } = context;
+    const { supabase, userId } = context;
 
-    const { data: conv } = await supabase
+    const { data: conv, error: ce } = await supabase
       .from("conversations")
       .select("id, mode, robot, category, subcategory, tone")
       .eq("id", data.id)
+      .eq("user_id", userId)
       .maybeSingle();
 
-    const { data: msgs } = await supabase
+    if (ce) {
+      console.error("[endConversation] fetch conversation failed:", ce.message);
+      throw new Error("Could not load conversation to wrap up.");
+    }
+    if (!conv) throw new Error("Conversation not found");
+
+    const { data: msgs, error: me } = await supabase
       .from("messages")
       .select("role, content")
       .eq("conversation_id", data.id)
+      .eq("user_id", userId)
       .order("created_at", { ascending: true });
+
+    if (me) {
+      console.error("[endConversation] fetch messages failed:", me.message);
+      throw new Error("Could not read conversation messages.");
+    }
 
     const userMsgs = (msgs ?? []).filter((m) => m.role === "user").map((m) => m.content);
     const stats = analyzeUserSpeech(userMsgs, data.durationS);
 
     let summary = "";
     let score: number | null = null;
-    const apiKey = process.env.GROQ_API_KEY;
+    let summaryWarning: string | null = null;
 
-    if (apiKey && msgs && msgs.length > 1 && conv) {
+    if (msgs && msgs.length > 1 && userMsgs.length > 0) {
       const transcript = msgs
         .slice(-30)
         .map((m) => `${m.role === "assistant" ? "ROBOT" : "USER"}: ${m.content}`)
@@ -236,73 +310,65 @@ export const endConversation = createServerFn({ method: "POST" })
       const analystSystem = isInterview
         ? `You are a senior interview coach. Analyze the candidate's performance. Be warm but honest.
 Return STRICT JSON: {"score": 0-100, "summary": "<3-5 sentences: strengths, gaps, one piece of actionable advice>"}`
-        : `You are a warm wellbeing companion reviewing a chat. 
+        : `You are a warm wellbeing companion reviewing a chat.
 Return STRICT JSON: {"score": 0-100 (mood/openness score), "summary": "<3-5 sentences: emotional themes, what showed up, one gentle next step>"}`;
+
       try {
-        const res = await fetch(
-          "https://api.groq.com/openai/v1/chat/completions",
-          {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              Authorization: `Bearer ${apiKey}`,
+        const completion = await createGroqChatCompletion({
+          messages: [
+            { role: "system", content: analystSystem },
+            {
+              role: "user",
+              content: `Stats: ${JSON.stringify(stats)}\n\nTranscript:\n${transcript}\n\nReturn only valid JSON with keys "score" and "summary".`,
             },
-            body: JSON.stringify({
-              model: "llama-3.1-8b-instant",
-              messages: [
-                {
-                  role: "system",
-                  content: analystSystem,
-                },
-                {
-                  role: "user",
-                  content: `Stats: ${JSON.stringify(stats)}\n\nTranscript:\n${transcript}\n\nReturn only JSON.`,
-                },
-              ],
-              temperature: 0.4,
-            }),
-          }
+          ],
+          temperature: 0.35,
+          maxCompletionTokens: 800,
+          reasoningEffort: "low",
+          responseFormatJson: true,
+        });
+
+        const parsed = parseJsonFromModelOutput<{ score?: unknown; summary?: unknown }>(
+          completion.content,
         );
 
-        if (res.ok) {
-          const json = await res.json();
-
-          const raw =
-            json?.choices?.[0]?.message?.content ?? "";
-
-          const match = raw.match(/\{[\s\S]*\}/);
-
-          if (match) {
-            const parsed = JSON.parse(match[0]);
-
-            if (typeof parsed.score === "number")
-              score = Math.max(0, Math.min(100, Math.round(parsed.score)));
-
-            if (typeof parsed.summary === "string")
-              summary = parsed.summary.slice(0, 1200);
+        if (parsed) {
+          if (typeof parsed.score === "number" && Number.isFinite(parsed.score)) {
+            score = Math.max(0, Math.min(100, Math.round(parsed.score)));
+          }
+          if (typeof parsed.summary === "string" && parsed.summary.trim()) {
+            summary = parsed.summary.trim().slice(0, 1200);
           }
         }
-      } catch {
-        // best-effort
+      } catch (err) {
+        summaryWarning =
+          err instanceof GroqServiceError
+            ? err.message
+            : "Session saved, but AI summary could not be generated right now.";
+        console.warn("[endConversation] summary generation skipped:", summaryWarning);
       }
     }
 
-    const summaryWithStats = [
-      summary,
-      `\n\n— Stats — words: ${stats.wordCount} · turns: ${stats.turns} · pace: ${stats.wpm} wpm · filler words: ${stats.fillerCount}`,
-    ].filter(Boolean).join("");
+    const statsLine = `— Stats — words: ${stats.wordCount} · turns: ${stats.turns} · pace: ${stats.wpm} wpm · filler words: ${stats.fillerCount}`;
+    const summaryWithStats = summary ? `${summary}\n\n${statsLine}` : statsLine;
 
     const { error } = await supabase
       .from("conversations")
       .update({
         ended_at: new Date().toISOString(),
         duration_s: data.durationS,
-        summary: summaryWithStats || null,
+        summary: summaryWithStats,
         score,
       })
-      .eq("id", data.id);
-    if (error) throw new Error(error.message);
-    return { ok: true, stats, score, summary };
+      .eq("id", data.id)
+      .eq("user_id", userId);
+
+    if (error) {
+      console.error("[endConversation] update conversation failed:", error.message);
+      throw new Error("Could not save session summary.");
+    }
+
+    return { ok: true, stats, score, summary, summaryWarning };
   });
 
 export const recordLogin = createServerFn({ method: "POST" })
@@ -310,22 +376,31 @@ export const recordLogin = createServerFn({ method: "POST" })
   .inputValidator(z.object({ userAgent: z.string().max(500).optional() }).parse)
   .handler(async ({ data, context }) => {
     const { supabase, userId } = context;
-    await supabase.from("login_history").insert({
+    const { error } = await supabase.from("login_history").insert({
       user_id: userId,
       user_agent: data.userAgent ?? null,
     });
+    if (error) {
+      console.error("[recordLogin] failed:", error.message);
+      return { ok: false };
+    }
     return { ok: true };
   });
 
 export const listLoginHistory = createServerFn({ method: "GET" })
   .middleware([requireSupabaseAuth])
   .handler(async ({ context }) => {
-    const { supabase } = context;
+    const { supabase, userId } = context;
     const { data, error } = await supabase
       .from("login_history")
       .select("id, signed_in_at, user_agent")
+      .eq("user_id", userId)
       .order("signed_in_at", { ascending: false })
       .limit(30);
-    if (error) throw new Error(error.message);
+
+    if (error) {
+      console.error("[listLoginHistory] failed:", error.message);
+      throw new Error("Could not load sign-in history.");
+    }
     return { logins: data ?? [] };
   });

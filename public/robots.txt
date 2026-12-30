@@ -1,0 +1,13 @@
+User-agent: *
+Allow: /
+Allow: /terms
+Allow: /privacy
+Disallow: /home
+Disallow: /setup
+Disallow: /chat
+Disallow: /history
+Disallow: /profile
+Disallow: /reset-password
+Disallow: /api/
+
+Sitemap: https://curo-five.vercel.app/sitemap.xml

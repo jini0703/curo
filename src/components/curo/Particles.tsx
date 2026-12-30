@@ -1,22 +1,31 @@
 import { useMemo } from "react";
 import { motion } from "framer-motion";
 
+/**
+ * Deterministic pseudo-random generator so SSR HTML and client hydration match identically.
+ */
+function seeded(index: number, salt: number): number {
+  const x = Math.sin((index + 1) * 12.9898 + salt * 78.233) * 43758.5453;
+  return x - Math.floor(x);
+}
+
 export function Particles({ count = 24 }: { count?: number }) {
   const dots = useMemo(
     () =>
       Array.from({ length: count }).map((_, i) => ({
         id: i,
-        left: Math.random() * 100,
-        top: Math.random() * 100,
-        size: 4 + Math.random() * 10,
-        duration: 6 + Math.random() * 10,
-        delay: Math.random() * 4,
+        left: Number((seeded(i, 1) * 100).toFixed(2)),
+        top: Number((seeded(i, 2) * 100).toFixed(2)),
+        size: Number((4 + seeded(i, 3) * 10).toFixed(2)),
+        duration: Number((6 + seeded(i, 4) * 10).toFixed(2)),
+        delay: Number((seeded(i, 5) * 4).toFixed(2)),
         hue: ["#ff7ac6", "#a78bfa", "#7dd3fc"][i % 3],
       })),
     [count],
   );
+
   return (
-    <div className="pointer-events-none fixed inset-0 overflow-hidden -z-10">
+    <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden -z-10">
       {dots.map((d) => (
         <motion.div
           key={d.id}
@@ -29,7 +38,12 @@ export function Particles({ count = 24 }: { count?: number }) {
             background: d.hue,
           }}
           animate={{ y: [0, -30, 0], x: [0, 12, 0], opacity: [0.3, 0.7, 0.3] }}
-          transition={{ duration: d.duration, delay: d.delay, repeat: Infinity, ease: "easeInOut" }}
+          transition={{
+            duration: d.duration,
+            delay: d.delay,
+            repeat: Infinity,
+            ease: "easeInOut",
+          }}
         />
       ))}
     </div>

@@ -4,41 +4,48 @@ import { supabaseAdmin } from "@/integrations/supabase/client.server";
 export const Route = createFileRoute("/api/keepalive")({
   server: {
     handlers: {
-      GET: async () => {
+      GET: async ({ request }) => {
+        const cronSecret = process.env.CRON_SECRET?.trim();
+        if (cronSecret) {
+          const authHeader = request.headers.get("authorization");
+          if (authHeader !== `Bearer ${cronSecret}`) {
+            return new Response(JSON.stringify({ status: "unauthorized" }), {
+              status: 401,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+        }
+
         try {
-          // Make a lightweight query to Supabase to keep the project active
-          // This prevents the free tier from auto-pausing due to inactivity.
           const { error } = await supabaseAdmin.from("profiles").select("id").limit(1);
-          
+
           if (error) {
-            console.error("Keepalive ping failed:", error);
-            return new Response(
-              JSON.stringify({ status: "error", error: error.message }),
-              { 
-                status: 500,
-                headers: { "Content-Type": "application/json" }
-              }
-            );
+            console.error("[Keepalive] Supabase ping failed:", error.message);
+            return new Response(JSON.stringify({ status: "error" }), {
+              status: 500,
+              headers: { "Content-Type": "application/json" },
+            });
           }
 
           return new Response(
-            JSON.stringify({ 
-              status: "ok", 
-              message: "Supabase pinged successfully to prevent pausing." 
+            JSON.stringify({
+              status: "ok",
+              message: "Supabase pinged successfully.",
             }),
             {
               status: 200,
-              headers: { "Content-Type": "application/json" }
-            }
+              headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+            },
           );
-        } catch (e: any) {
-          return new Response(
-            JSON.stringify({ status: "error", error: e.message }),
-            { 
-              status: 500,
-              headers: { "Content-Type": "application/json" }
-            }
+        } catch (err) {
+          console.error(
+            "[Keepalive] unexpected error:",
+            err instanceof Error ? err.message : String(err),
           );
+          return new Response(JSON.stringify({ status: "error" }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
         }
       },
     },
