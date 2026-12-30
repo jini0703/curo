@@ -15,6 +15,7 @@ import {
   createSupabaseChatTurnStore,
   executeIdempotentChatTurn,
   IdempotencyConflictError,
+  IdempotencySchemaUnavailableError,
 } from "./chat-turn.server";
 
 const ModeEnum = z.enum(["interview", "companion"]);
@@ -183,6 +184,10 @@ export const sendMessage = createServerFn({ method: "POST" })
     } catch (err) {
       if (err instanceof IdempotencyConflictError) {
         setResponseStatus(409);
+        throw err;
+      }
+      if (err instanceof IdempotencySchemaUnavailableError) {
+        setResponseStatus(503);
         throw err;
       }
       throw err;

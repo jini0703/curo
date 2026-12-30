@@ -6,11 +6,15 @@ import crypto from "node:crypto";
 
 import {
   computeRequestPayloadHash,
+  createSupabaseChatTurnStore,
   executeIdempotentChatTurn,
   IdempotencyConflictError,
+  IdempotencySchemaUnavailableError,
   type ChatTurnStore,
   type PersistedMessage,
 } from "../chat-turn.server.ts";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { Database } from "../../../integrations/supabase/types.ts";
 import {
   createVoicePlayerCore,
   type AudioElementLike,
@@ -144,6 +148,18 @@ function createMockRlsStore() {
         return null;
       }
       return { ...req };
+    },
+    async tryBackfillRequestHash(requestId, userId, requestHash) {
+      const req = chatRequests.get(requestId);
+      if (!req || req.user_id !== userId || !ownsConversation(req.conversation_id, userId)) {
+        return false;
+      }
+      if (req.request_hash !== null) {
+        return false;
+      }
+      req.request_hash = requestHash;
+      req.updated_at = new Date().toISOString();
+      return true;
     },
     async tryReclaimRequest(requestId, userId, requestHash, staleBeforeIso) {
       const req = chatRequests.get(requestId);
@@ -664,6 +680,279 @@ describe("3 & 4. Server-side DB-backed idempotency, duplicate request IDs & lost
 
     const inflightResult = await inflight;
     assert.equal(inflightResult.reply, "In-flight reply");
+  });
+
+  it("rejects legacy NULL-hash pending and failed rows safely without polling or reclaiming", async () => {
+    const { store, conversations, chatRequests } = createMockRlsStore();
+    const userA = "11111111-1111-1111-1111-111111111111";
+    const convA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+
+    conversations.set(convA, {
+      id: convA,
+      user_id: userA,
+      mode: "companion",
+      robot: "aria",
+      category: "Stress & Anxiety",
+      subcategory: null,
+      tone: "Supportive",
+    });
+
+    let groqCalls = 0;
+    const completeFn = async () => {
+      groqCalls += 1;
+      return { content: "should never run", model: "openai/gpt-oss-20b" };
+    };
+
+    // 1. Legacy NULL-hash PENDING row (no persisted user message) + different message -> 409 immediately
+    const nullPendingReqId = "ffffffff-ffff-ffff-ffff-fffffffffff1";
+    chatRequests.set(nullPendingReqId, {
+      request_id: nullPendingReqId,
+      conversation_id: convA,
+      user_id: userA,
+      request_hash: null,
+      status: "pending",
+      user_message_id: null,
+      assistant_message_id: null,
+      reply: null,
+      model: null,
+      error_message: null,
+      updated_at: new Date().toISOString(),
+    });
+
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store,
+          userId: userA,
+          conversationId: convA,
+          userText: "Different message on pending NULL-hash row",
+          requestId: nullPendingReqId,
+          completeFn,
+          pollIntervalMs: 10,
+          maxPollAttempts: 2,
+        }),
+      (err: unknown) => err instanceof IdempotencyConflictError && err.statusCode === 409,
+    );
+    assert.equal(chatRequests.get(nullPendingReqId)?.request_hash, null);
+
+    // 2. Legacy NULL-hash FAILED row + different message -> 409 safely (must NOT reclaim)
+    const nullFailedReqId = "ffffffff-ffff-ffff-ffff-fffffffffff2";
+    chatRequests.set(nullFailedReqId, {
+      request_id: nullFailedReqId,
+      conversation_id: convA,
+      user_id: userA,
+      request_hash: null,
+      status: "failed",
+      user_message_id: null,
+      assistant_message_id: null,
+      reply: null,
+      model: null,
+      error_message: "Prior failure",
+      updated_at: new Date(Date.now() - 120_000).toISOString(),
+    });
+
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store,
+          userId: userA,
+          conversationId: convA,
+          userText: "Different message on failed NULL-hash row",
+          requestId: nullFailedReqId,
+          completeFn,
+        }),
+      (err: unknown) => err instanceof IdempotencyConflictError && err.statusCode === 409,
+    );
+    assert.equal(chatRequests.get(nullFailedReqId)?.status, "failed");
+    assert.equal(chatRequests.get(nullFailedReqId)?.request_hash, null);
+    assert.equal(groqCalls, 0);
+  });
+
+  it("verifies legacy NULL-hash completed row against original persisted user message and atomically backfills request_hash", async () => {
+    const { store, conversations, messages, chatRequests } = createMockRlsStore();
+    const userA = "11111111-1111-1111-1111-111111111111";
+    const convA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const legacyReqId = "ffffffff-ffff-ffff-ffff-fffffffffff3";
+    const userMsgId = "11111111-2222-3333-4444-555555555551";
+    const assistantMsgId = "11111111-2222-3333-4444-555555555552";
+
+    conversations.set(convA, {
+      id: convA,
+      user_id: userA,
+      mode: "companion",
+      robot: "aria",
+      category: "Motivation",
+      subcategory: null,
+      tone: "Friendly",
+    });
+
+    messages.push(
+      {
+        id: userMsgId,
+        conversation_id: convA,
+        user_id: userA,
+        role: "user",
+        content: "My exact legacy message",
+        created_at: new Date().toISOString(),
+        client_request_id: legacyReqId,
+      },
+      {
+        id: assistantMsgId,
+        conversation_id: convA,
+        user_id: userA,
+        role: "assistant",
+        content: "Legacy saved reply",
+        created_at: new Date().toISOString(),
+        client_request_id: legacyReqId,
+      },
+    );
+
+    chatRequests.set(legacyReqId, {
+      request_id: legacyReqId,
+      conversation_id: convA,
+      user_id: userA,
+      request_hash: null,
+      status: "completed",
+      user_message_id: userMsgId,
+      assistant_message_id: assistantMsgId,
+      reply: "Legacy saved reply",
+      model: "openai/gpt-oss-20b",
+      error_message: null,
+      updated_at: new Date().toISOString(),
+    });
+
+    let groqCalls = 0;
+    const completeFn = async () => {
+      groqCalls += 1;
+      return { content: "should never run", model: "openai/gpt-oss-20b" };
+    };
+
+    // Different payload on legacy row is rejected BEFORE any backfill
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store,
+          userId: userA,
+          conversationId: convA,
+          userText: "Wrong message text",
+          requestId: legacyReqId,
+          completeFn,
+        }),
+      (err: unknown) => err instanceof IdempotencyConflictError && err.statusCode === 409,
+    );
+    assert.equal(chatRequests.get(legacyReqId)?.request_hash, null);
+
+    // Exact original payload verifies against stored user message, atomically backfills hash, and returns cached reply
+    const result = await executeIdempotentChatTurn({
+      store,
+      userId: userA,
+      conversationId: convA,
+      userText: "My exact legacy message",
+      requestId: legacyReqId,
+      completeFn,
+    });
+    const expectedHash = computeRequestPayloadHash(userA, convA, "My exact legacy message");
+    assert.equal(result.deduplicated, true);
+    assert.equal(result.reply, "Legacy saved reply");
+    assert.equal(chatRequests.get(legacyReqId)?.request_hash, expectedHash);
+    assert.equal(groqCalls, 0);
+  });
+
+  it("fails closed with HTTP 503 when chat_requests table or request_hash column is missing", async () => {
+    const userA = "11111111-1111-1111-1111-111111111111";
+    const convA = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+
+    function createMissingSchemaSupabase(schemaError: { code: string; message: string }) {
+      const fake = {
+        from(table: string) {
+          if (table === "conversations") {
+            return {
+              select() {
+                return {
+                  eq() {
+                    return {
+                      eq() {
+                        return {
+                          async maybeSingle() {
+                            return {
+                              data: {
+                                id: convA,
+                                mode: "companion",
+                                robot: "aria",
+                                category: "Motivation",
+                                subcategory: null,
+                                tone: "Friendly",
+                              },
+                              error: null,
+                            };
+                          },
+                        };
+                      },
+                    };
+                  },
+                };
+              },
+            };
+          }
+          if (table === "chat_requests") {
+            return {
+              async insert() {
+                return { data: null, error: schemaError };
+              },
+            };
+          }
+          throw new Error(`Unexpected table access: ${table}`);
+        },
+      };
+      return fake as unknown as SupabaseClient<Database>;
+    }
+
+    let groqCalls = 0;
+    const completeFn = async () => {
+      groqCalls += 1;
+      return { content: "should never run", model: "openai/gpt-oss-20b" };
+    };
+
+    // Missing request_hash column (Postgres 42703)
+    const missingColStore = createSupabaseChatTurnStore(
+      createMissingSchemaSupabase({
+        code: "42703",
+        message: 'column "request_hash" of relation "chat_requests" does not exist',
+      }),
+    );
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store: missingColStore,
+          userId: userA,
+          conversationId: convA,
+          userText: "Hello",
+          requestId: crypto.randomUUID(),
+          completeFn,
+        }),
+      (err: unknown) => err instanceof IdempotencySchemaUnavailableError && err.statusCode === 503,
+    );
+
+    // Missing chat_requests table (Postgres 42P01)
+    const missingTableStore = createSupabaseChatTurnStore(
+      createMissingSchemaSupabase({
+        code: "42P01",
+        message: 'relation "public.chat_requests" does not exist',
+      }),
+    );
+    await assert.rejects(
+      () =>
+        executeIdempotentChatTurn({
+          store: missingTableStore,
+          userId: userA,
+          conversationId: convA,
+          userText: "Hello",
+          requestId: crypto.randomUUID(),
+          completeFn,
+        }),
+      (err: unknown) => err instanceof IdempotencySchemaUnavailableError && err.statusCode === 503,
+    );
+    assert.equal(groqCalls, 0);
   });
 });
 
