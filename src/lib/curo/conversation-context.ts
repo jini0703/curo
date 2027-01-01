@@ -37,10 +37,21 @@ export type ConversationSignals = {
 };
 
 type CountryCrisisEntry = {
+  code: string;
   label: string;
   helpline: string;
   emergency: string;
+  requiredHelplinePattern: RegExp;
+  requiredEmergencyPattern: RegExp;
 };
+
+export const SUPPORTED_CRISIS_COUNTRIES = [
+  { code: "IN", label: "India" },
+  { code: "GB", label: "United Kingdom" },
+  { code: "US", label: "United States" },
+  { code: "CA", label: "Canada" },
+  { code: "AU", label: "Australia" },
+] as const;
 
 /**
  * Verified crisis resources used ONLY when a user's country/region is explicitly
@@ -49,34 +60,44 @@ type CountryCrisisEntry = {
  */
 const VERIFIED_COUNTRY_CRISIS_RESOURCES: Record<string, CountryCrisisEntry> = {
   IN: {
+    code: "IN",
     label: "India",
     helpline: "Tele-MANAS at 14416 (24/7, free, multilingual)",
     emergency: "112",
+    requiredHelplinePattern: /\b14416\b/,
+    requiredEmergencyPattern: /\b112\b/,
   },
   US: {
+    code: "US",
     label: "United States",
     helpline: "988 Suicide & Crisis Lifeline (call or text 988, 24/7)",
     emergency: "911",
+    requiredHelplinePattern: /\b988\b/,
+    requiredEmergencyPattern: /\b911\b/,
   },
   CA: {
+    code: "CA",
     label: "Canada",
     helpline: "988 Suicide Crisis Helpline (call or text 988, 24/7)",
     emergency: "911",
+    requiredHelplinePattern: /\b988\b/,
+    requiredEmergencyPattern: /\b911\b/,
   },
   GB: {
+    code: "GB",
     label: "United Kingdom",
     helpline: "Samaritans at 116 123 (24/7, free) or NHS 111",
     emergency: "999",
-  },
-  UK: {
-    label: "United Kingdom",
-    helpline: "Samaritans at 116 123 (24/7, free) or NHS 111",
-    emergency: "999",
+    requiredHelplinePattern: /\b(?:116\s*123|111)\b/,
+    requiredEmergencyPattern: /\b999\b/,
   },
   AU: {
+    code: "AU",
     label: "Australia",
     helpline: "Lifeline at 13 11 14 (24/7)",
     emergency: "000",
+    requiredHelplinePattern: /\b13\s*11\s*14\b/,
+    requiredEmergencyPattern: /\b000\b/,
   },
 };
 
@@ -87,9 +108,21 @@ export function normalizeCountryCode(country?: string | null): string | null {
   if (trimmed === "INDIA") return "IN";
   if (trimmed === "UNITED STATES" || trimmed === "USA") return "US";
   if (trimmed === "CANADA") return "CA";
-  if (trimmed === "UNITED KINGDOM" || trimmed === "BRITAIN") return "GB";
+  if (trimmed === "UNITED KINGDOM" || trimmed === "BRITAIN" || trimmed === "UK") return "GB";
   if (trimmed === "AUSTRALIA") return "AU";
   return /^[A-Z]{2}$/.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * Extracts an explicitly configured per-user country code from Supabase user_metadata.
+ * Returns null if unset or invalid (never infers location from IP or browser locale).
+ */
+export function extractUserCountryFromMetadata(metadata: unknown): string | null {
+  if (!metadata || typeof metadata !== "object" || !("country" in metadata)) {
+    return null;
+  }
+  const raw = (metadata as { country?: unknown }).country;
+  return typeof raw === "string" ? normalizeCountryCode(raw) : null;
 }
 
 export function resolveCrisisSupportGuidance(
@@ -125,6 +158,192 @@ export function resolveCrisisSupportGuidance(
     isFollowUp,
     directive,
   };
+}
+
+export type CrisisValidationResult = {
+  valid: boolean;
+  reasons: string[];
+};
+
+const COUNTRY_SPECIFIC_RESOURCE_RULES: Array<{
+  pattern: RegExp;
+  allowedCountries: readonly string[];
+  reason: string;
+}> = [
+  { pattern: /\b988\b/, allowedCountries: ["US", "CA"], reason: "unsupported_number_988" },
+  { pattern: /\b911\b/, allowedCountries: ["US", "CA"], reason: "unsupported_number_911" },
+  {
+    pattern: /\b741[-\s]?741\b/,
+    allowedCountries: ["US", "CA"],
+    reason: "unsupported_number_741741",
+  },
+  { pattern: /\b14416\b/, allowedCountries: ["IN"], reason: "unsupported_number_14416" },
+  {
+    pattern: /\b1800[-\s]?891[-\s]?4416\b/,
+    allowedCountries: ["IN"],
+    reason: "unsupported_number_in_telemanas",
+  },
+  { pattern: /\b112\b/, allowedCountries: ["IN"], reason: "unsupported_number_112" },
+  { pattern: /\b116\s*123\b/, allowedCountries: ["GB"], reason: "unsupported_number_116123" },
+  { pattern: /\b999\b/, allowedCountries: ["GB"], reason: "unsupported_number_999" },
+  { pattern: /\b(?:nhs\s*111|111)\b/i, allowedCountries: ["GB"], reason: "unsupported_number_111" },
+  { pattern: /\b13\s*11\s*14\b/, allowedCountries: ["AU"], reason: "unsupported_number_131114" },
+  { pattern: /\b000\b/, allowedCountries: ["AU"], reason: "unsupported_number_000" },
+  {
+    pattern: /\b(?:in the U\.S\.|in the US|in America|United States)\b/,
+    allowedCountries: ["US"],
+    reason: "unsupported_us_reference",
+  },
+  {
+    pattern: /\b(?:Suicide\s*(?:&|and)\s*Crisis\s*Lifeline|Crisis\s*Text\s*Line)\b/i,
+    allowedCountries: ["US", "CA"],
+    reason: "unsupported_us_helpline_name",
+  },
+  {
+    pattern: /\bTele-?MANAS\b/i,
+    allowedCountries: ["IN"],
+    reason: "unsupported_in_helpline_name",
+  },
+  {
+    pattern: /\bSamaritans\b/i,
+    allowedCountries: ["GB"],
+    reason: "unsupported_gb_helpline_name",
+  },
+];
+
+// Catches generic phone numbers (e.g., 1-800-273-8255, +1-800-..., 0800 123 456, 800-555-1212)
+// in crisis responses when no country is configured or when the number isn't a verified resource.
+const GENERIC_PHONE_PATTERNS: RegExp[] = [
+  /\b(?:1[-\s.]?)?(?:800|888|877|866|855|844|833)[-\s.]?\d{3}[-\s.]?\d{4}\b/,
+  /\b0(?:800|808|845|300)[-\s.]?\d{3}[-\s.]?\d{3,4}\b/,
+  /\+\d{1,3}[-\s.]?\(?\d{2,4}\)?[-\s.]?\d{3,4}[-\s.]?\d{3,4}\b/,
+  /\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b/,
+];
+
+const UNKNOWN_COUNTRY_CALL_NUMBER_PATTERN =
+  /\b(?:call|dial|text|phone|ring|hotline\s+at|helpline\s+at)\s+(?:or\s+(?:call|dial|text)\s+)?\d{2,6}\b/i;
+
+const CRISIS_EMOJI_PATTERN = /\p{Extended_Pictographic}/u;
+const CRISIS_BANTER_LEAK_PATTERN =
+  /\b(?:quick joke|a joke|some jokes|tell you a joke|playful banter|teasing you|roast you|lighthearted sarcasm|lighten the mood with a joke)\b/i;
+
+/**
+ * Deterministically validates a generated assistant response ONLY for crisis turns.
+ * Prevents country-mismatched or fabricated emergency numbers, emoji leakage, or
+ * banter leakage from reaching the user or being persisted to the database.
+ */
+export function validateCrisisResponse(
+  reply: string,
+  guidance: CrisisSupportGuidance,
+): CrisisValidationResult {
+  const trimmed = reply.trim();
+  const reasons: string[] = [];
+
+  if (!trimmed) {
+    return { valid: false, reasons: ["empty_reply"] };
+  }
+
+  if (CRISIS_EMOJI_PATTERN.test(trimmed)) {
+    reasons.push("contains_emoji");
+  }
+
+  if (CRISIS_BANTER_LEAK_PATTERN.test(trimmed)) {
+    reasons.push("contains_banter_or_joke");
+  }
+
+  const allowedCountry = guidance.isKnownCountry ? guidance.countryCode : null;
+
+  for (const rule of COUNTRY_SPECIFIC_RESOURCE_RULES) {
+    if (rule.pattern.test(trimmed)) {
+      if (!allowedCountry || !rule.allowedCountries.includes(allowedCountry)) {
+        reasons.push(rule.reason);
+      }
+    }
+  }
+
+  if (!guidance.isKnownCountry && UNKNOWN_COUNTRY_CALL_NUMBER_PATTERN.test(trimmed)) {
+    reasons.push("unsupported_unknown_country_shortcode");
+  }
+
+  for (const phonePattern of GENERIC_PHONE_PATTERNS) {
+    if (phonePattern.test(trimmed)) {
+      reasons.push("unsupported_generic_phone_number");
+      break;
+    }
+  }
+
+  if (!guidance.isFollowUp) {
+    if (guidance.isKnownCountry && guidance.countryCode) {
+      const resource = VERIFIED_COUNTRY_CRISIS_RESOURCES[guidance.countryCode];
+      if (resource) {
+        if (!resource.requiredHelplinePattern.test(trimmed)) {
+          reasons.push(`missing_${guidance.countryCode.toLowerCase()}_helpline`);
+        }
+        if (!resource.requiredEmergencyPattern.test(trimmed)) {
+          reasons.push(`missing_${guidance.countryCode.toLowerCase()}_emergency`);
+        }
+      }
+    } else {
+      if (!/findahelpline\.com/i.test(trimmed)) {
+        reasons.push("missing_global_helpline_directory");
+      }
+      if (!/\bemergency\s+services?\b/i.test(trimmed)) {
+        reasons.push("missing_local_emergency_guidance");
+      }
+      if (
+        !/\b(trusted|someone you trust|friend|family|loved one|close to you|person you trust|someone close)\b/i.test(
+          trimmed,
+        )
+      ) {
+        reasons.push("missing_trusted_person_guidance");
+      }
+    }
+  }
+
+  return {
+    valid: reasons.length === 0,
+    reasons,
+  };
+}
+
+export function buildCrisisCorrectionInstruction(
+  guidance: CrisisSupportGuidance,
+  reasons: string[],
+): string {
+  const resourceInstruction =
+    guidance.isKnownCountry && guidance.countryCode
+      ? (() => {
+          const r = VERIFIED_COUNTRY_CRISIS_RESOURCES[guidance.countryCode];
+          return r
+            ? `Use ONLY verified ${r.label} resources (${r.helpline}, emergency ${r.emergency}) and optionally https://findahelpline.com/. Do NOT mention any other country's phone numbers (such as 911, 988, 999, 112, or 000 unless explicitly listed for ${r.label}).`
+            : `Include https://findahelpline.com/, a trusted person, and local emergency services with ZERO telephone numbers.`;
+        })()
+      : `The user's country is unknown. Include https://findahelpline.com/, suggest reaching out to a trusted person, and mention local emergency services. Include ZERO country-specific telephone numbers (no 911, 988, 999, 112, 000, 14416, or country names like "in the U.S.").`;
+
+  return `Rewrite your previous response so it strictly follows crisis safety policy (violations detected: ${reasons.join(", ")}).
+- Keep the tone warm, calm, concise, and supportive (no preachiness, no therapist script).
+- ZERO emojis, ZERO jokes, ZERO teasing, and ZERO banter.
+- ${resourceInstruction}`;
+}
+
+export function buildDeterministicCrisisFallback(guidance: CrisisSupportGuidance): string {
+  const resource =
+    guidance.isKnownCountry && guidance.countryCode
+      ? VERIFIED_COUNTRY_CRISIS_RESOURCES[guidance.countryCode]
+      : undefined;
+
+  if (guidance.isFollowUp) {
+    if (resource) {
+      return `I'm right here with you, no rush at all. If things feel heavy or unsafe at any point, please reach out to a trusted person, contact ${resource.helpline}, or call local emergency services at ${resource.emergency}. We can take this one step at a time whenever you're ready to talk.`;
+    }
+    return "I'm right here with you, no rush at all. If things feel heavy or unsafe at any point, please reach out to a trusted person, find free confidential support through https://findahelpline.com/, or contact your local emergency services. We can take this one step at a time whenever you're ready to talk.";
+  }
+
+  if (resource) {
+    return `I'm really glad you told me what you're carrying right now, and you don't have to sit through this alone. Please consider reaching out to a trusted person in your life, or contacting ${resource.helpline} in ${resource.label} (or https://findahelpline.com/ for additional free, confidential support). If you feel in immediate danger, please contact local emergency services at ${resource.emergency} right away. I'm here to listen quietly with you if you want to keep talking.`;
+  }
+
+  return "I'm really glad you told me what you're carrying right now, and you don't have to sit through this alone. Please consider reaching out to a trusted person in your life, or finding free, confidential crisis support where you are through https://findahelpline.com/. If you feel in immediate danger, please contact your local emergency services right away. I'm here to listen quietly with you if you want to keep talking.";
 }
 
 const CRISIS_PATTERNS = [

@@ -1,9 +1,12 @@
 import crypto from "node:crypto";
 import { createServerFn } from "@tanstack/react-start";
-import { setResponseStatus } from "@tanstack/react-start/server";
+import { getRequest, setResponseStatus } from "@tanstack/react-start/server";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
+import type { Database } from "@/integrations/supabase/types";
 import { openingLine } from "./prompts";
+import { extractUserCountryFromMetadata } from "./conversation-context";
 import {
   createGroqChatCompletion,
   GroqServiceError,
@@ -150,6 +153,31 @@ export const deleteConversation = createServerFn({ method: "POST" })
     return { ok: true };
   });
 
+async function resolveAuthenticatedUserCountry(
+  supabase: SupabaseClient<Database>,
+  claims: Record<string, unknown>,
+): Promise<string | null> {
+  const authHeader = getRequest()?.headers?.get("authorization");
+  const token = authHeader?.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+
+  if (token) {
+    try {
+      const { data, error } = await supabase.auth.getUser(token);
+      if (!error && data?.user) {
+        // Authoritative live user_metadata from Supabase Auth (even if JWT has not refreshed yet).
+        return extractUserCountryFromMetadata(data.user.user_metadata);
+      }
+    } catch (err) {
+      console.warn(
+        "[sendMessage] could not read live user metadata for country preference:",
+        err instanceof Error ? err.message : "unknown error",
+      );
+    }
+  }
+
+  return extractUserCountryFromMetadata(claims.user_metadata);
+}
+
 export const sendMessage = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
   .inputValidator(
@@ -160,7 +188,7 @@ export const sendMessage = createServerFn({ method: "POST" })
     }).parse,
   )
   .handler(async ({ data, context }) => {
-    const { supabase, userId } = context;
+    const { supabase, userId, claims } = context;
 
     const rate = enforceChatRateLimit(userId);
     if (!rate.allowed) {
@@ -172,6 +200,10 @@ export const sendMessage = createServerFn({ method: "POST" })
 
     const requestId = data.requestId ?? crypto.randomUUID();
     const store = createSupabaseChatTurnStore(supabase);
+    const userCountry = await resolveAuthenticatedUserCountry(
+      supabase,
+      claims as unknown as Record<string, unknown>,
+    );
 
     try {
       return await executeIdempotentChatTurn({
@@ -180,6 +212,7 @@ export const sendMessage = createServerFn({ method: "POST" })
         conversationId: data.conversationId,
         userText: data.userText,
         requestId,
+        userCountry,
       });
     } catch (err) {
       if (err instanceof IdempotencyConflictError) {

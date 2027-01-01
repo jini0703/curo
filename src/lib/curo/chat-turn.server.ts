@@ -1,9 +1,13 @@
 import crypto from "node:crypto";
-import process from "node:process";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import { systemPromptFor } from "./prompts.ts";
-import { analyzeConversationContext } from "./conversation-context.ts";
+import {
+  analyzeConversationContext,
+  buildCrisisCorrectionInstruction,
+  buildDeterministicCrisisFallback,
+  validateCrisisResponse,
+} from "./conversation-context.ts";
 import {
   createGroqChatCompletion,
   GroqServiceError,
@@ -511,7 +515,7 @@ export async function executeIdempotentChatTurn(params: {
     conversationId,
     userText,
     requestId,
-    userCountry = process.env.CURO_USER_COUNTRY?.trim() || null,
+    userCountry = null,
     completeFn = createGroqChatCompletion,
     pollIntervalMs = 300,
     maxPollAttempts = 60,
@@ -618,18 +622,20 @@ export async function executeIdempotentChatTurn(params: {
     signals,
   });
 
+  const conversationMessages = chronologicalHistory
+    .filter((m) => m.role === "user" || m.role === "assistant")
+    .map((m) => ({
+      role: (m.role === "assistant" ? "assistant" : "user") as "assistant" | "user",
+      content: m.content,
+    }));
+
   let reply: string;
   let usedModel: string;
   try {
     const completion = await completeFn({
       messages: [
         { role: "system", content: system },
-        ...chronologicalHistory
-          .filter((m) => m.role === "user" || m.role === "assistant")
-          .map((m) => ({
-            role: (m.role === "assistant" ? "assistant" : "user") as "assistant" | "user",
-            content: m.content,
-          })),
+        ...conversationMessages,
         { role: "user", content: userText },
       ],
       temperature: signals.recommendedTemperature,
@@ -647,6 +653,43 @@ export async function executeIdempotentChatTurn(params: {
           : "The AI companion hit a snag. Please retry your message.";
     await store.markRequestFailed(requestId, userId, friendly);
     throw new Error(friendly);
+  }
+
+  // Deterministic crisis-response validation BEFORE database persistence.
+  // Runs strictly on crisis turns so ordinary conversations containing numbers are untouched.
+  if (signals.safetyLevel === "crisis" && signals.crisisGuidance) {
+    const initialValidation = validateCrisisResponse(reply, signals.crisisGuidance);
+    if (!initialValidation.valid) {
+      try {
+        const correction = await completeFn({
+          messages: [
+            { role: "system", content: system },
+            ...conversationMessages,
+            { role: "user", content: userText },
+            { role: "assistant", content: reply },
+            {
+              role: "system",
+              content: buildCrisisCorrectionInstruction(
+                signals.crisisGuidance,
+                initialValidation.reasons,
+              ),
+            },
+          ],
+          temperature: 0.4,
+          maxCompletionTokens: 512,
+          reasoningEffort: "low",
+        });
+        const retryValidation = validateCrisisResponse(correction.content, signals.crisisGuidance);
+        if (retryValidation.valid) {
+          reply = correction.content;
+          usedModel = correction.model;
+        } else {
+          reply = buildDeterministicCrisisFallback(signals.crisisGuidance);
+        }
+      } catch {
+        reply = buildDeterministicCrisisFallback(signals.crisisGuidance);
+      }
+    }
   }
 
   try {

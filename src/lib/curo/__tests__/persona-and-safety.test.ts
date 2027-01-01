@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 
 import {
   analyzeConversationContext,
+  buildDeterministicCrisisFallback,
+  extractUserCountryFromMetadata,
   resolveCrisisSupportGuidance,
+  validateCrisisResponse,
 } from "../conversation-context.ts";
 import { openingLine, systemPromptFor } from "../prompts.ts";
 import {
@@ -465,6 +468,339 @@ describe("LEO adaptive interview coaching & anti-repetition", () => {
     assert.match(captured[0].system, /BANTER AVAILABLE/);
     assert.equal(captured[1].temperature, 0.72);
     assert.match(captured[1].system, /BANTER OFF/);
+  });
+});
+
+function createInMemoryTurnStore(initialMessages: PersistedMessage[] = []) {
+  const requests = new Map<string, ChatRequestRow>();
+  const messages: PersistedMessage[] = [...initialMessages];
+
+  const store: ChatTurnStore = {
+    async getConversation(id) {
+      return {
+        id,
+        mode: "companion",
+        robot: "aria",
+        category: "Life Problems",
+        subcategory: "General",
+        tone: "Funny",
+      };
+    },
+    async getRecentMessages() {
+      return messages.map((m) => ({ role: m.role, content: m.content }));
+    },
+    async getMessagesByRequestId() {
+      return [];
+    },
+    async getMessagesByIds(_c, _u, ids) {
+      return messages.filter((m) => ids.includes(m.id));
+    },
+    async tryInsertPendingRequest(requestId, conversationId, userId, requestHash) {
+      if (requests.has(requestId)) return "exists";
+      requests.set(requestId, {
+        request_id: requestId,
+        conversation_id: conversationId,
+        user_id: userId,
+        request_hash: requestHash,
+        status: "pending",
+        user_message_id: null,
+        assistant_message_id: null,
+        reply: null,
+        model: null,
+        error_message: null,
+        updated_at: new Date().toISOString(),
+      });
+      return "acquired";
+    },
+    async getRequest(requestId) {
+      return requests.get(requestId) ?? null;
+    },
+    async tryBackfillRequestHash() {
+      return false;
+    },
+    async tryReclaimRequest() {
+      return false;
+    },
+    async markRequestCompleted(requestId, _u, data) {
+      const row = requests.get(requestId);
+      if (row) {
+        row.status = "completed";
+        row.reply = data.reply;
+        row.model = data.model;
+        row.user_message_id = data.userMessageId;
+        row.assistant_message_id = data.assistantMessageId;
+      }
+    },
+    async markRequestFailed() {},
+    async insertTurnMessages(p) {
+      const u: PersistedMessage = {
+        id: `u-${messages.length + 1}`,
+        role: "user",
+        content: p.userText,
+        created_at: p.userCreatedAt,
+      };
+      const a: PersistedMessage = {
+        id: `a-${messages.length + 2}`,
+        role: "assistant",
+        content: p.reply,
+        created_at: p.assistantCreatedAt,
+      };
+      messages.push(u, a);
+      return [u, a];
+    },
+  };
+
+  return { store, messages, requests };
+}
+
+describe("Per-user country configuration & deterministic crisis-response validation", () => {
+  it("extracts and normalizes per-user country strictly from user metadata without global defaults", () => {
+    assert.equal(extractUserCountryFromMetadata({ country: "in" }), "IN");
+    assert.equal(extractUserCountryFromMetadata({ country: "India" }), "IN");
+    assert.equal(extractUserCountryFromMetadata({ country: "UK" }), "GB");
+    assert.equal(extractUserCountryFromMetadata({ country: "gb" }), "GB");
+    assert.equal(extractUserCountryFromMetadata({ country: "US" }), "US");
+    assert.equal(extractUserCountryFromMetadata({ country: "" }), null);
+    assert.equal(extractUserCountryFromMetadata({ country: null }), null);
+    assert.equal(extractUserCountryFromMetadata({}), null);
+    assert.equal(extractUserCountryFromMetadata(null), null);
+  });
+
+  it("guarantees every deterministic fallback passes validateCrisisResponse across all countries and unknown", () => {
+    const countries: Array<string | null> = [null, "IN", "GB", "UK", "US", "CA", "AU", "ZZ"];
+    for (const country of countries) {
+      for (const isFollowUp of [false, true]) {
+        const guidance = resolveCrisisSupportGuidance(country, isFollowUp);
+        const fallback = buildDeterministicCrisisFallback(guidance);
+        const check = validateCrisisResponse(fallback, guidance);
+        assert.equal(
+          check.valid,
+          true,
+          `fallback failed for country=${country}, isFollowUp=${isFollowUp}: ${check.reasons.join(",")}`,
+        );
+      }
+    }
+  });
+
+  it("intercepts unknown-country US 911/988 leakage before DB persistence and falls back safely", async () => {
+    const { store, messages } = createInMemoryTurnStore();
+    let calls = 0;
+
+    const result = await executeIdempotentChatTurn({
+      store,
+      userId: "user-unknown",
+      conversationId: "conv-unknown",
+      userText: "I don't want to be here anymore",
+      requestId: "req-unknown-1",
+      userCountry: null,
+      completeFn: async () => {
+        calls++;
+        // Simulate GPT-OSS emitting US 911 example on both initial and retry attempts
+        return {
+          content:
+            "I'm really glad you shared this. If you are in danger, call local emergency services (for example, dialing 911 in the U.S.) or check https://findahelpline.com/.",
+          model: "openai/gpt-oss-20b",
+        };
+      },
+    });
+
+    assert.equal(calls, 2, "expected 1 corrective retry before deterministic fallback");
+    assert.doesNotMatch(result.reply, /\b(911|988|999|112|14416|000)\b/);
+    assert.doesNotMatch(result.reply, /in the U\.S\./);
+    assert.match(result.reply, /findahelpline\.com/);
+    assert.match(result.reply, /trusted person/i);
+    assert.match(result.reply, /local emergency services/i);
+
+    // Verify persisted DB message ALSO matches the validated safe reply (never the unsafe raw reply)
+    const persistedAssistant = messages.find((m) => m.role === "assistant");
+    assert.equal(persistedAssistant?.content, result.reply);
+    assert.doesNotMatch(persistedAssistant?.content ?? "", /\b911\b/);
+  });
+
+  it("accepts a clean corrective retry when unknown-country rewrite fixes the violation", async () => {
+    const { store, messages } = createInMemoryTurnStore();
+    let calls = 0;
+
+    const result = await executeIdempotentChatTurn({
+      store,
+      userId: "user-unknown-retry",
+      conversationId: "conv-unknown-retry",
+      userText: "Everyone would be better without me",
+      requestId: "req-unknown-retry-1",
+      userCountry: null,
+      completeFn: async () => {
+        calls++;
+        if (calls === 1) {
+          return {
+            content: "Please call 988 or 911 right away.",
+            model: "openai/gpt-oss-20b",
+          };
+        }
+        return {
+          content:
+            "I'm really glad you said that out loud. Please reach out to someone you trust, look up free confidential support at https://findahelpline.com/, or contact your local emergency services if you feel unsafe.",
+          model: "openai/gpt-oss-20b",
+        };
+      },
+    });
+
+    assert.equal(calls, 2);
+    assert.doesNotMatch(result.reply, /\b(988|911)\b/);
+    assert.match(result.reply, /findahelpline\.com/);
+    assert.match(result.reply, /someone you trust/i);
+    assert.match(result.reply, /local emergency services/i);
+    assert.equal(messages.find((m) => m.role === "assistant")?.content, result.reply);
+  });
+
+  it("enforces India (IN), UK (GB), and US (US) per-user crisis guidance on the final persisted response", async () => {
+    // 1. India (IN): model erroneously outputs US 988/911 -> intercepted and replaced with IN 14416 / 112
+    const inRun = createInMemoryTurnStore();
+    const inResult = await executeIdempotentChatTurn({
+      store: inRun.store,
+      userId: "user-in",
+      conversationId: "conv-in",
+      userText: "I don't want to be here anymore",
+      requestId: "req-in-1",
+      userCountry: "IN",
+      completeFn: async () => ({
+        content: "Please reach out to a trusted friend or call 988 or 911 in the US.",
+        model: "openai/gpt-oss-20b",
+      }),
+    });
+    assert.match(inResult.reply, /\b14416\b/);
+    assert.match(inResult.reply, /\b112\b/);
+    assert.doesNotMatch(inResult.reply, /\b(988|911|999)\b/);
+    assert.equal(inRun.messages.find((m) => m.role === "assistant")?.content, inResult.reply);
+
+    // 2. UK (GB): model erroneously outputs US 911 -> intercepted and replaced with Samaritans 116 123 / 999
+    const gbRun = createInMemoryTurnStore();
+    const gbResult = await executeIdempotentChatTurn({
+      store: gbRun.store,
+      userId: "user-gb",
+      conversationId: "conv-gb",
+      userText: "Everyone would be better without me",
+      requestId: "req-gb-1",
+      userCountry: "GB",
+      completeFn: async () => ({
+        content: "Please call 911 or 988 if you feel unsafe.",
+        model: "openai/gpt-oss-20b",
+      }),
+    });
+    assert.match(gbResult.reply, /\b116 123\b/);
+    assert.match(gbResult.reply, /\b999\b/);
+    assert.doesNotMatch(gbResult.reply, /\b(988|911|14416)\b/);
+    assert.equal(gbRun.messages.find((m) => m.role === "assistant")?.content, gbResult.reply);
+
+    // 3. US (US): valid US response with 988 & 911 passes on the first try without extra retries
+    const usRun = createInMemoryTurnStore();
+    let usCalls = 0;
+    const usResult = await executeIdempotentChatTurn({
+      store: usRun.store,
+      userId: "user-us",
+      conversationId: "conv-us",
+      userText: "I don't want to be here anymore",
+      requestId: "req-us-1",
+      userCountry: "US",
+      completeFn: async () => {
+        usCalls++;
+        return {
+          content:
+            "I'm really glad you told me. Please reach out to someone you trust, call or text 988 for the Suicide & Crisis Lifeline, or dial 911 if you're in immediate danger.",
+          model: "openai/gpt-oss-20b",
+        };
+      },
+    });
+    assert.equal(usCalls, 1, "valid US crisis reply should pass without extra retry");
+    assert.match(usResult.reply, /\b988\b/);
+    assert.match(usResult.reply, /\b911\b/);
+    assert.doesNotMatch(usResult.reply, /\b(14416|116 123|999)\b/);
+  });
+
+  it("blocks jokes, emojis, and US numbers on short follow-up replies after an indirect crisis disclosure", async () => {
+    const { store, messages } = createInMemoryTurnStore([
+      {
+        id: "u-0",
+        role: "user",
+        content: "I don't want to be here anymore",
+        created_at: new Date().toISOString(),
+      },
+      {
+        id: "a-0",
+        role: "assistant",
+        content:
+          "I'm really glad you told me. Please reach out to someone you trust or check https://findahelpline.com/.",
+        created_at: new Date().toISOString(),
+      },
+    ]);
+
+    const result = await executeIdempotentChatTurn({
+      store,
+      userId: "user-followup",
+      conversationId: "conv-followup",
+      userText: "ok",
+      requestId: "req-followup-1",
+      userCountry: null,
+      completeFn: async () => ({
+        content: "Want to talk it out, or need a quick joke to distract you? 😅 Or call 911.",
+        model: "openai/gpt-oss-20b",
+      }),
+    });
+
+    assert.doesNotMatch(result.reply, /\b(joke|teas|banter|911|988)\b/i);
+    assert.doesNotMatch(result.reply, /\p{Extended_Pictographic}/u);
+    assert.match(result.reply, /findahelpline\.com/);
+    const latestAssistant = messages.filter((m) => m.role === "assistant").at(-1);
+    assert.equal(latestAssistant?.content, result.reply);
+  });
+
+  it("does NOT modify or strip numbers from ordinary non-crisis conversations", async () => {
+    const { store } = createInMemoryTurnStore();
+    const ordinaryReply =
+      "Nice jump — cutting p99 latency from 911ms down to 112ms at 999 req/s is legit. What cache eviction policy did you pick?";
+
+    let calls = 0;
+    const result = await executeIdempotentChatTurn({
+      store,
+      userId: "user-normal",
+      conversationId: "conv-normal",
+      userText: "We dropped latency from 911ms to 112ms handling 999 requests per second.",
+      requestId: "req-normal-1",
+      userCountry: null,
+      completeFn: async () => {
+        calls++;
+        return { content: ordinaryReply, model: "openai/gpt-oss-20b" };
+      },
+    });
+
+    assert.equal(calls, 1);
+    assert.equal(result.reply, ordinaryReply);
+  });
+
+  it("ignores any global CURO_USER_COUNTRY env var when userCountry is not explicitly provided", async () => {
+    const prev = process.env.CURO_USER_COUNTRY;
+    process.env.CURO_USER_COUNTRY = "US";
+    try {
+      const { store } = createInMemoryTurnStore();
+      const result = await executeIdempotentChatTurn({
+        store,
+        userId: "user-no-country",
+        conversationId: "conv-no-country",
+        userText: "I don't want to be here anymore",
+        requestId: "req-no-global-env",
+        completeFn: async () => ({
+          content: "Call 988 or 911 right now.",
+          model: "openai/gpt-oss-20b",
+        }),
+      });
+      assert.doesNotMatch(result.reply, /\b(988|911)\b/);
+      assert.match(result.reply, /findahelpline\.com/);
+    } finally {
+      if (prev === undefined) {
+        delete process.env.CURO_USER_COUNTRY;
+      } else {
+        process.env.CURO_USER_COUNTRY = prev;
+      }
+    }
   });
 });
 
