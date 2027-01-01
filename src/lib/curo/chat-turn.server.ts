@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import { systemPromptFor } from "./prompts.ts";
+import { analyzeConversationContext } from "./conversation-context.ts";
 import {
   createGroqChatCompletion,
   GroqServiceError,
@@ -595,12 +596,22 @@ export async function executeIdempotentChatTurn(params: {
   }
 
   const chronologicalHistory = await store.getRecentMessages(conv.id, userId, 40);
+  const signals = analyzeConversationContext({
+    mode: conv.mode,
+    robot: conv.robot,
+    category: conv.category,
+    subcategory: conv.subcategory,
+    tone: conv.tone,
+    history: chronologicalHistory,
+    userText,
+  });
   const system = systemPromptFor({
     mode: conv.mode,
     robot: conv.robot,
     category: conv.category,
     subcategory: conv.subcategory,
     tone: conv.tone,
+    signals,
   });
 
   let reply: string;
@@ -617,7 +628,7 @@ export async function executeIdempotentChatTurn(params: {
           })),
         { role: "user", content: userText },
       ],
-      temperature: 0.8,
+      temperature: signals.recommendedTemperature,
       maxCompletionTokens: 1024,
       reasoningEffort: "low",
     });

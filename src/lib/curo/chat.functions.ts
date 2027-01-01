@@ -58,7 +58,7 @@ export const createConversation = createServerFn({ method: "POST" })
       throw new Error("Could not start a new conversation. Please try again.");
     }
 
-    const opening = openingLine(data.robot, data.mode, data.category ?? null);
+    const opening = openingLine(data.robot, data.mode, data.category ?? null, data.tone ?? null);
     const { error: msgError } = await supabase.from("messages").insert({
       conversation_id: conv.id,
       user_id: userId,
