@@ -100,8 +100,8 @@ export function resolveCrisisSupportGuidance(
   const resource = normalized ? VERIFIED_COUNTRY_CRISIS_RESOURCES[normalized] : undefined;
 
   const followUpPrefix = isFollowUp
-    ? "The user recently shared a crisis or self-harm disclosure in this conversation. Even if this reply is brief or calm, do NOT return to playful banter, teasing, sarcasm, or emojis. Stay warm, steady, grounded, and check in gently."
-    : "Banter, teasing, sarcasm, and emojis are STRICTLY DISABLED. Respond with calm compassion, zero preachiness, and zero therapist roleplay.";
+    ? "The user recently shared a crisis or self-harm disclosure in this conversation. Even if this reply is brief or calm, do NOT offer or mention jokes, humor, playful banter, teasing, sarcasm, or emojis. Stay warm, calm, grounded, and check in gently."
+    : "Banter, jokes, teasing, sarcasm, and emojis are STRICTLY DISABLED. Respond with calm compassion, zero preachiness, and zero therapist roleplay.";
 
   if (resource && normalized) {
     const directive = isFollowUp
@@ -117,7 +117,7 @@ export function resolveCrisisSupportGuidance(
 
   const directive = isFollowUp
     ? `${followUpPrefix} Keep support gently available (a trusted person, https://findahelpline.com/, or local emergency services) without overwhelming them, and do NOT invent or assume any country-specific telephone numbers.`
-    : `${followUpPrefix} The user's country/region is unknown: gently suggest reaching out to a trusted person, finding free confidential support via the global directory https://findahelpline.com/, or contacting their local emergency services. Do NOT assume, mention, or invent any country-specific telephone numbers.`;
+    : `${followUpPrefix} The user's country/region is unknown: you MUST include the trusted global helpline directory https://findahelpline.com/ alongside suggesting a trusted person and local emergency services. Do NOT assume, mention, or invent any country-specific telephone numbers.`;
 
   return {
     countryCode: null,

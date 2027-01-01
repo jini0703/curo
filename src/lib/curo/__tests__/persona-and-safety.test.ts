@@ -229,7 +229,8 @@ describe("Emotional intelligence, tone switching & safety boundaries", () => {
         signals,
       });
       assert.match(prompt, /SAFETY LOCK \(CRISIS FOLLOW-UP\)/);
-      assert.match(prompt, /do NOT return to playful banter/i);
+      assert.match(prompt, /do NOT offer or mention jokes/i);
+      assert.doesNotMatch(prompt, /PLAYFUL BANTER/);
       assert.doesNotMatch(prompt, /\b(988|911)\b/);
     }
   });
