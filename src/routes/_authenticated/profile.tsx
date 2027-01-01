@@ -7,6 +7,10 @@ import { KeyRound, LogOut, ShieldCheck } from "lucide-react";
 import { supabase } from "@/integrations/supabase/client";
 import { listLoginHistory } from "@/lib/curo/chat.functions";
 import { formatAuthError, formatUserAgent } from "@/lib/curo/auth-utils";
+import {
+  extractUserCountryFromMetadata,
+  SUPPORTED_CRISIS_COUNTRIES,
+} from "@/lib/curo/conversation-context";
 
 export const Route = createFileRoute("/_authenticated/profile")({
   head: () => ({
@@ -22,6 +26,7 @@ function ProfilePage() {
   const [email, setEmail] = useState("");
   const [provider, setProvider] = useState("");
   const [name, setName] = useState("");
+  const [country, setCountry] = useState("");
   const [initialLoading, setInitialLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -65,6 +70,7 @@ function ProfilePage() {
               ? user.user_metadata.name
               : "";
         setName(data?.display_name ?? metaName);
+        setCountry(extractUserCountryFromMetadata(user.user_metadata) ?? "");
       } catch (err: unknown) {
         if (mounted) {
           setLoadError(err instanceof Error ? err.message : "Could not load your profile.");
@@ -100,9 +106,18 @@ function ProfilePage() {
         .upsert({ id: user.id, display_name: trimmed || null });
       if (error) throw error;
 
-      // Best-effort sync to auth metadata so header/greetings stay consistent
-      await supabase.auth.updateUser({ data: { full_name: trimmed } }).catch(() => {});
+      // Persist explicit per-user country preference and display name to auth metadata
+      const normalizedCountry = country.trim().toUpperCase() || null;
+      const { error: metaError } = await supabase.auth.updateUser({
+        data: { full_name: trimmed, country: normalizedCountry },
+      });
+      if (metaError) throw metaError;
+
+      // Refresh session so JWT user_metadata stays in sync immediately
+      await supabase.auth.refreshSession().catch(() => {});
+
       setName(trimmed);
+      setCountry(normalizedCountry ?? "");
       toast.success("Profile updated");
     } catch (e: unknown) {
       toast.error(e instanceof Error ? e.message : "Could not save profile");
@@ -192,6 +207,35 @@ function ProfilePage() {
             onChange={(e) => setName(e.target.value)}
             className="mt-2 w-full rounded-2xl glass px-4 py-3 text-sm text-white placeholder:text-white/45 outline-none focus:ring-2 focus:ring-pink-300/70 disabled:opacity-60"
           />
+        </div>
+
+        <div>
+          <label
+            htmlFor="profile-country"
+            className="block text-xs uppercase tracking-widest text-white/65"
+          >
+            Country / region (optional)
+          </label>
+          <select
+            id="profile-country"
+            autoComplete="country"
+            disabled={initialLoading || saving}
+            value={country}
+            onChange={(e) => setCountry(e.target.value)}
+            aria-describedby="profile-country-help"
+            className="mt-2 w-full rounded-2xl glass px-4 py-3 text-sm text-white outline-none focus:ring-2 focus:ring-pink-300/70 disabled:opacity-60 [&>option]:bg-slate-900 [&>option]:text-white"
+          >
+            <option value="">Not set (use global helpline directory)</option>
+            {SUPPORTED_CRISIS_COUNTRIES.map((c) => (
+              <option key={c.code} value={c.code}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+          <p id="profile-country-help" className="mt-1.5 text-xs text-white/60">
+            Optional. Used only to show verified local crisis helplines if you ever need urgent
+            support. CURO never infers your location from your IP.
+          </p>
         </div>
 
         <button

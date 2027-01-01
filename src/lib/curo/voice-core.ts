@@ -5,6 +5,18 @@
 
 export type RobotId = "aria" | "leo";
 
+/**
+ * Strips Unicode emoji pictographs and variation selectors before TTS /
+ * SpeechSynthesis playback so expressive chat emojis are not read aloud
+ * awkwardly (e.g., "skull", "loudly crying face").
+ */
+export function stripEmojisForSpeech(text: string): string {
+  return text
+    .replace(/\p{Extended_Pictographic}|\uFE0F|\u200D/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 type WindowWithWebkitAudio = Window & {
   webkitAudioContext?: typeof AudioContext;
 };
@@ -176,7 +188,7 @@ export function createVoicePlayerCore(robot: RobotId, deps: VoicePlayerDeps) {
   }
 
   async function play(text: string): Promise<void> {
-    const trimmed = text.trim();
+    const trimmed = stripEmojisForSpeech(text);
     if (disposed || !trimmed) return;
 
     // Cancel any in-progress speech/audio so two voices can never play simultaneously.

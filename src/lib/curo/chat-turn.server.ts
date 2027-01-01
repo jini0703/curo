@@ -3,6 +3,12 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import { systemPromptFor } from "./prompts.ts";
 import {
+  analyzeConversationContext,
+  buildCrisisCorrectionInstruction,
+  buildDeterministicCrisisFallback,
+  validateCrisisResponse,
+} from "./conversation-context.ts";
+import {
   createGroqChatCompletion,
   GroqServiceError,
   type GroqCompletionOptions,
@@ -497,6 +503,7 @@ export async function executeIdempotentChatTurn(params: {
   conversationId: string;
   userText: string;
   requestId: string;
+  userCountry?: string | null;
   completeFn?: (opts: GroqCompletionOptions) => Promise<GroqCompletionResult>;
   pollIntervalMs?: number;
   maxPollAttempts?: number;
@@ -508,6 +515,7 @@ export async function executeIdempotentChatTurn(params: {
     conversationId,
     userText,
     requestId,
+    userCountry = null,
     completeFn = createGroqChatCompletion,
     pollIntervalMs = 300,
     maxPollAttempts = 60,
@@ -595,13 +603,31 @@ export async function executeIdempotentChatTurn(params: {
   }
 
   const chronologicalHistory = await store.getRecentMessages(conv.id, userId, 40);
+  const signals = analyzeConversationContext({
+    mode: conv.mode,
+    robot: conv.robot,
+    category: conv.category,
+    subcategory: conv.subcategory,
+    tone: conv.tone,
+    history: chronologicalHistory,
+    userText,
+    userCountry,
+  });
   const system = systemPromptFor({
     mode: conv.mode,
     robot: conv.robot,
     category: conv.category,
     subcategory: conv.subcategory,
     tone: conv.tone,
+    signals,
   });
+
+  const conversationMessages = chronologicalHistory
+    .filter((m) => m.role === "user" || m.role === "assistant")
+    .map((m) => ({
+      role: (m.role === "assistant" ? "assistant" : "user") as "assistant" | "user",
+      content: m.content,
+    }));
 
   let reply: string;
   let usedModel: string;
@@ -609,15 +635,10 @@ export async function executeIdempotentChatTurn(params: {
     const completion = await completeFn({
       messages: [
         { role: "system", content: system },
-        ...chronologicalHistory
-          .filter((m) => m.role === "user" || m.role === "assistant")
-          .map((m) => ({
-            role: (m.role === "assistant" ? "assistant" : "user") as "assistant" | "user",
-            content: m.content,
-          })),
+        ...conversationMessages,
         { role: "user", content: userText },
       ],
-      temperature: 0.8,
+      temperature: signals.recommendedTemperature,
       maxCompletionTokens: 1024,
       reasoningEffort: "low",
     });
@@ -632,6 +653,43 @@ export async function executeIdempotentChatTurn(params: {
           : "The AI companion hit a snag. Please retry your message.";
     await store.markRequestFailed(requestId, userId, friendly);
     throw new Error(friendly);
+  }
+
+  // Deterministic crisis-response validation BEFORE database persistence.
+  // Runs strictly on crisis turns so ordinary conversations containing numbers are untouched.
+  if (signals.safetyLevel === "crisis" && signals.crisisGuidance) {
+    const initialValidation = validateCrisisResponse(reply, signals.crisisGuidance);
+    if (!initialValidation.valid) {
+      try {
+        const correction = await completeFn({
+          messages: [
+            { role: "system", content: system },
+            ...conversationMessages,
+            { role: "user", content: userText },
+            { role: "assistant", content: reply },
+            {
+              role: "system",
+              content: buildCrisisCorrectionInstruction(
+                signals.crisisGuidance,
+                initialValidation.reasons,
+              ),
+            },
+          ],
+          temperature: 0.4,
+          maxCompletionTokens: 512,
+          reasoningEffort: "low",
+        });
+        const retryValidation = validateCrisisResponse(correction.content, signals.crisisGuidance);
+        if (retryValidation.valid) {
+          reply = correction.content;
+          usedModel = correction.model;
+        } else {
+          reply = buildDeterministicCrisisFallback(signals.crisisGuidance);
+        }
+      } catch {
+        reply = buildDeterministicCrisisFallback(signals.crisisGuidance);
+      }
+    }
   }
 
   try {
