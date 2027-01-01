@@ -12,13 +12,7 @@ export const INTERVIEW_CATEGORIES: CategoryTree = {
     "UI/UX",
     "Mobile Development",
   ],
-  Finance: [
-    "Investment Banking",
-    "Accounting",
-    "Trading",
-    "Financial Analysis",
-    "Risk Management",
-  ],
+  Finance: ["Investment Banking", "Accounting", "Trading", "Financial Analysis", "Risk Management"],
   Sales: ["B2B Sales", "Enterprise Sales", "Retail Sales", "SaaS Sales"],
   Marketing: ["Digital Marketing", "Brand Strategy", "Growth Marketing", "SEO"],
   HR: ["Recruitment", "Employee Relations", "Compensation"],
@@ -51,9 +45,4 @@ export const COMPANION_TONES = [
   "Chill",
 ] as const;
 
-export const INTERVIEW_TONES = [
-  "Friendly",
-  "Professional",
-  "Tough",
-  "Supportive",
-] as const;
+export const INTERVIEW_TONES = ["Friendly", "Professional", "Tough", "Supportive"] as const;
