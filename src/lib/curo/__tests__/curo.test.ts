@@ -6,9 +6,13 @@ import {
   clearGroqModelCache,
   createGroqChatCompletion,
   DEFAULT_GROQ_MODEL,
+  ENTERPRISE_LEGACY_CHAT_MODELS,
   GroqServiceError,
   isChatCompletionModel,
   parseJsonFromModelOutput,
+  PREFERRED_CHAT_MODELS,
+  PREVIEW_FALLBACK_CHAT_MODELS,
+  PRODUCTION_CHAT_MODELS,
   sanitizeModelOutput,
   selectBestAvailableModel,
 } from "../groq.server.ts";
@@ -56,6 +60,52 @@ describe("Groq service (groq.server.ts)", () => {
     assert.equal(selectBestAvailableModel(models), "openai/gpt-oss-20b");
     assert.equal(selectBestAvailableModel(models, "openai/gpt-oss-20b"), "openai/gpt-oss-120b");
     assert.equal(selectBestAvailableModel(["whisper-large-v3", "playai-tts"]), null);
+  });
+
+  it("prefers Production models over Enterprise legacy models, and ranks Preview models last", () => {
+    assert.deepEqual(
+      [...PREFERRED_CHAT_MODELS],
+      [
+        ...PRODUCTION_CHAT_MODELS,
+        ...ENTERPRISE_LEGACY_CHAT_MODELS,
+        ...PREVIEW_FALLBACK_CHAT_MODELS,
+      ],
+    );
+
+    // Production model beats both Enterprise legacy and Preview models
+    assert.equal(
+      selectBestAvailableModel([
+        "qwen/qwen3.8-27b",
+        "llama-3.1-8b-instant",
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
+      ]),
+      "openai/gpt-oss-120b",
+    );
+
+    // Enterprise legacy Production models beat Preview model when no standard Production model is available
+    assert.equal(
+      selectBestAvailableModel([
+        "qwen/qwen3.8-27b",
+        "llama-3.1-8b-instant",
+        "llama-3.3-70b-versatile",
+      ]),
+      "llama-3.3-70b-versatile",
+    );
+    assert.equal(
+      selectBestAvailableModel(["qwen/qwen3.8-27b", "llama-3.1-8b-instant"]),
+      "llama-3.1-8b-instant",
+    );
+
+    // Preview model is selected only as a last-resort fallback when no Production model is available
+    assert.equal(
+      selectBestAvailableModel([
+        "whisper-large-v3",
+        "openai/gpt-oss-safeguard-20b",
+        "qwen/qwen3.8-27b",
+      ]),
+      "qwen/qwen3.8-27b",
+    );
   });
 
   it("strips <think> reasoning tags and parses fenced JSON cleanly", () => {

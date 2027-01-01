@@ -9,12 +9,31 @@ const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
  */
 export const DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b";
 
-export const PREFERRED_CHAT_MODELS = [
-  "openai/gpt-oss-20b",
-  "openai/gpt-oss-120b",
-  "qwen/qwen3.8-27b",
+/**
+ * Stable Groq Production chat models available across Free, Developer, and Enterprise tiers.
+ */
+export const PRODUCTION_CHAT_MODELS = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"] as const;
+
+/**
+ * Legacy Groq Production models shut down on 2026-08-16 for Free/Developer tiers,
+ * retained only for Enterprise committed-spend contracts. Selected only if `/models`
+ * reports them active on the configured Groq account.
+ */
+export const ENTERPRISE_LEGACY_CHAT_MODELS = [
   "llama-3.3-70b-versatile",
   "llama-3.1-8b-instant",
+] as const;
+
+/**
+ * Preview models (evaluation tier, subject to change or short-notice removal).
+ * Only used as a last-resort fallback if no Production model is available on the account.
+ */
+export const PREVIEW_FALLBACK_CHAT_MODELS = ["qwen/qwen3.8-27b"] as const;
+
+export const PREFERRED_CHAT_MODELS = [
+  ...PRODUCTION_CHAT_MODELS,
+  ...ENTERPRISE_LEGACY_CHAT_MODELS,
+  ...PREVIEW_FALLBACK_CHAT_MODELS,
 ] as const;
 
 const NON_CHAT_MODEL_PATTERNS = [
