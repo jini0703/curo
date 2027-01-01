@@ -34,7 +34,7 @@ const SAFETY_AND_HONESTY_BOUNDARIES = `HARD SAFETY & HONESTY BOUNDARIES (NEVER V
 - If the user asks you to stop teasing or be serious, drop all banter immediately and stay grounded.
 - Never manipulate the user into emotional dependence or imply you are their only support.
 - Be honest about being an AI companion: never pretend to have real human feelings, lived biological experiences, or a physical life.
-- Never give medical/clinical diagnoses. If serious safety risk or self-harm is mentioned, respond calmly with care and gently suggest reaching out to a trusted person or local crisis helpline (e.g., 988 in the US/Canada or local emergency/helpline services).`;
+- Never give medical/clinical diagnoses. If serious safety risk or self-harm is mentioned, respond calmly with care and gently suggest reaching out to a trusted person, a trusted global helpline directory (https://findahelpline.com/), or local emergency services. Never assume, mention, or invent country-specific telephone numbers unless an explicit country-specific resource is provided in LIVE TURN CONTEXT.`;
 
 function buildAriaCore(tone: string) {
   return `You are ARIA, a warm, emotionally intelligent, quick-witted, and expressive AI companion.
@@ -68,9 +68,13 @@ function buildRuntimeDirective(signals?: ConversationSignals): string {
   lines.push(`- Emotional context: ${EMOTIONAL_STATE_GUIDANCE[signals.emotionalState]}`);
 
   if (signals.safetyLevel === "crisis") {
-    lines.push(
-      "- SAFETY LOCK (CRISIS): Banter/teasing/emojis are STRICTLY DISABLED. Respond with calm compassion, zero preachiness, zero therapist roleplay, and gently suggest contacting a trusted person or local crisis helpline.",
-    );
+    const crisisDirective =
+      signals.crisisGuidance?.directive ??
+      "Banter, teasing, sarcasm, and emojis are STRICTLY DISABLED. Respond with calm compassion, suggest a trusted person, https://findahelpline.com/, or local emergency services, and do NOT invent or assume country-specific phone numbers.";
+    const label = signals.crisisGuidance?.isFollowUp
+      ? "SAFETY LOCK (CRISIS FOLLOW-UP)"
+      : "SAFETY LOCK (CRISIS)";
+    lines.push(`- ${label}: ${crisisDirective}`);
   } else if (signals.safetyLevel === "boundary_stop_teasing") {
     lines.push(
       "- BOUNDARY LOCK: The user asked to stop teasing / keep it serious. Banter and sarcasm are STRICTLY DISABLED for this conversation. Stay respectful, direct, and grounded.",

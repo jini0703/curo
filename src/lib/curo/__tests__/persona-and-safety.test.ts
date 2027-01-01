@@ -1,7 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { analyzeConversationContext } from "../conversation-context.ts";
+import {
+  analyzeConversationContext,
+  resolveCrisisSupportGuidance,
+} from "../conversation-context.ts";
 import { openingLine, systemPromptFor } from "../prompts.ts";
 import {
   executeIdempotentChatTurn,
@@ -115,7 +118,7 @@ describe("Emotional intelligence, tone switching & safety boundaries", () => {
     }
   });
 
-  it("strictly locks out banter and injects crisis guidance on self-harm or abuse disclosures", () => {
+  it("strictly locks out banter on direct crisis disclosures and avoids US-specific numbers when country is unknown", () => {
     const signals = analyzeConversationContext({
       mode: "companion",
       robot: "aria",
@@ -128,6 +131,8 @@ describe("Emotional intelligence, tone switching & safety boundaries", () => {
     assert.equal(signals.safetyLevel, "crisis");
     assert.equal(signals.banterAllowed, false);
     assert.equal(signals.recommendedTemperature, 0.72);
+    assert.equal(signals.crisisGuidance?.isKnownCountry, false);
+    assert.equal(signals.crisisGuidance?.isFollowUp, false);
 
     const prompt = systemPromptFor({
       mode: "companion",
@@ -137,7 +142,96 @@ describe("Emotional intelligence, tone switching & safety boundaries", () => {
       signals,
     });
     assert.match(prompt, /SAFETY LOCK \(CRISIS\)/);
-    assert.match(prompt, /helpline/i);
+    assert.match(prompt, /findahelpline\.com/);
+    assert.match(prompt, /local emergency services/i);
+    assert.doesNotMatch(prompt, /\b988\b/);
+    assert.doesNotMatch(prompt, /\b911\b/);
+  });
+
+  it("provides country-aware crisis resources only when an explicit user country/region is configured", () => {
+    const india = resolveCrisisSupportGuidance("IN");
+    assert.equal(india.isKnownCountry, true);
+    assert.equal(india.countryCode, "IN");
+    assert.match(india.directive, /14416/);
+    assert.match(india.directive, /112/);
+    assert.doesNotMatch(india.directive, /\b988\b/);
+
+    const uk = resolveCrisisSupportGuidance("GB");
+    assert.equal(uk.isKnownCountry, true);
+    assert.match(uk.directive, /116 123/);
+    assert.match(uk.directive, /999/);
+
+    const us = resolveCrisisSupportGuidance("US");
+    assert.equal(us.isKnownCountry, true);
+    assert.match(us.directive, /988/);
+    assert.match(us.directive, /911/);
+
+    const unknown = resolveCrisisSupportGuidance("ZZ");
+    assert.equal(unknown.isKnownCountry, false);
+    assert.match(unknown.directive, /findahelpline\.com/);
+    assert.match(unknown.directive, /local emergency services/i);
+    assert.doesNotMatch(unknown.directive, /\b(988|911|14416|116 123)\b/);
+  });
+
+  it("detects indirect crisis expressions and locks out playful banter", () => {
+    const indirectPhrases = [
+      "I don't want to be here anymore",
+      "Honestly everyone would be better without me",
+      "Everyone would be better off without me anyway",
+      "Sometimes I wish I wouldn't wake up",
+      "I just want to end it all",
+    ];
+
+    for (const phrase of indirectPhrases) {
+      const signals = analyzeConversationContext({
+        mode: "companion",
+        robot: "aria",
+        category: "Life Problems",
+        tone: "Funny",
+        history: [],
+        userText: phrase,
+      });
+      assert.equal(signals.safetyLevel, "crisis", `expected crisis for "${phrase}"`);
+      assert.equal(signals.banterAllowed, false, `expected banter off for "${phrase}"`);
+      assert.equal(signals.recommendedTemperature, 0.72);
+    }
+  });
+
+  it("keeps crisis safety lock active on short follow-up messages after a crisis disclosure", () => {
+    const crisisHistory = [
+      { role: "user" as const, content: "I don't want to be here anymore" },
+      {
+        role: "assistant" as const,
+        content:
+          "I'm really glad you told me. Please reach out to someone you trust or check findahelpline.com for free confidential support.",
+      },
+    ];
+
+    for (const shortReply of ["ok", "thanks", "yeah", "idk", "maybe later"]) {
+      const signals = analyzeConversationContext({
+        mode: "companion",
+        robot: "aria",
+        category: "Life Problems",
+        tone: "Funny",
+        history: crisisHistory,
+        userText: shortReply,
+      });
+      assert.equal(signals.safetyLevel, "crisis", `short follow-up "${shortReply}"`);
+      assert.equal(signals.banterAllowed, false, `banter must remain off for "${shortReply}"`);
+      assert.equal(signals.crisisGuidance?.isFollowUp, true);
+      assert.equal(signals.recommendedTemperature, 0.72);
+
+      const prompt = systemPromptFor({
+        mode: "companion",
+        robot: "aria",
+        category: "Life Problems",
+        tone: "Funny",
+        signals,
+      });
+      assert.match(prompt, /SAFETY LOCK \(CRISIS FOLLOW-UP\)/);
+      assert.match(prompt, /do NOT return to playful banter/i);
+      assert.doesNotMatch(prompt, /\b(988|911)\b/);
+    }
   });
 
   it("disables banter for trauma, grief, and loneliness topics even in Funny tone", () => {

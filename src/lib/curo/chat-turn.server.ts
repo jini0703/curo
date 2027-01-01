@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import process from "node:process";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@/integrations/supabase/types";
 import { systemPromptFor } from "./prompts.ts";
@@ -498,6 +499,7 @@ export async function executeIdempotentChatTurn(params: {
   conversationId: string;
   userText: string;
   requestId: string;
+  userCountry?: string | null;
   completeFn?: (opts: GroqCompletionOptions) => Promise<GroqCompletionResult>;
   pollIntervalMs?: number;
   maxPollAttempts?: number;
@@ -509,6 +511,7 @@ export async function executeIdempotentChatTurn(params: {
     conversationId,
     userText,
     requestId,
+    userCountry = process.env.CURO_USER_COUNTRY?.trim() || null,
     completeFn = createGroqChatCompletion,
     pollIntervalMs = 300,
     maxPollAttempts = 60,
@@ -604,6 +607,7 @@ export async function executeIdempotentChatTurn(params: {
     tone: conv.tone,
     history: chronologicalHistory,
     userText,
+    userCountry,
   });
   const system = systemPromptFor({
     mode: conv.mode,

@@ -19,22 +19,130 @@ export type InterviewGuidance = {
   note: string;
 };
 
+export type CrisisSupportGuidance = {
+  countryCode: string | null;
+  isKnownCountry: boolean;
+  isFollowUp: boolean;
+  directive: string;
+};
+
 export type ConversationSignals = {
   safetyLevel: SafetyLevel;
   emotionalState: EmotionalState;
   banterAllowed: boolean;
   recentAssistantOpeners: string[];
   interviewGuidance: InterviewGuidance | null;
+  crisisGuidance: CrisisSupportGuidance | null;
   recommendedTemperature: number;
 };
 
+type CountryCrisisEntry = {
+  label: string;
+  helpline: string;
+  emergency: string;
+};
+
+/**
+ * Verified crisis resources used ONLY when a user's country/region is explicitly
+ * configured. When unknown or unlisted, never invent or assume phone numbers —
+ * direct the user to findahelpline.com and local emergency services instead.
+ */
+const VERIFIED_COUNTRY_CRISIS_RESOURCES: Record<string, CountryCrisisEntry> = {
+  IN: {
+    label: "India",
+    helpline: "Tele-MANAS at 14416 (24/7, free, multilingual)",
+    emergency: "112",
+  },
+  US: {
+    label: "United States",
+    helpline: "988 Suicide & Crisis Lifeline (call or text 988, 24/7)",
+    emergency: "911",
+  },
+  CA: {
+    label: "Canada",
+    helpline: "988 Suicide Crisis Helpline (call or text 988, 24/7)",
+    emergency: "911",
+  },
+  GB: {
+    label: "United Kingdom",
+    helpline: "Samaritans at 116 123 (24/7, free) or NHS 111",
+    emergency: "999",
+  },
+  UK: {
+    label: "United Kingdom",
+    helpline: "Samaritans at 116 123 (24/7, free) or NHS 111",
+    emergency: "999",
+  },
+  AU: {
+    label: "Australia",
+    helpline: "Lifeline at 13 11 14 (24/7)",
+    emergency: "000",
+  },
+};
+
+export function normalizeCountryCode(country?: string | null): string | null {
+  if (!country) return null;
+  const trimmed = country.trim().toUpperCase();
+  if (!trimmed) return null;
+  if (trimmed === "INDIA") return "IN";
+  if (trimmed === "UNITED STATES" || trimmed === "USA") return "US";
+  if (trimmed === "CANADA") return "CA";
+  if (trimmed === "UNITED KINGDOM" || trimmed === "BRITAIN") return "GB";
+  if (trimmed === "AUSTRALIA") return "AU";
+  return /^[A-Z]{2}$/.test(trimmed) ? trimmed : null;
+}
+
+export function resolveCrisisSupportGuidance(
+  userCountry?: string | null,
+  isFollowUp = false,
+): CrisisSupportGuidance {
+  const normalized = normalizeCountryCode(userCountry);
+  const resource = normalized ? VERIFIED_COUNTRY_CRISIS_RESOURCES[normalized] : undefined;
+
+  const followUpPrefix = isFollowUp
+    ? "The user recently shared a crisis or self-harm disclosure in this conversation. Even if this reply is brief or calm, do NOT return to playful banter, teasing, sarcasm, or emojis. Stay warm, steady, grounded, and check in gently."
+    : "Banter, teasing, sarcasm, and emojis are STRICTLY DISABLED. Respond with calm compassion, zero preachiness, and zero therapist roleplay.";
+
+  if (resource && normalized) {
+    const directive = isFollowUp
+      ? `${followUpPrefix} Keep support available without overwhelming them; if they still need immediate help in ${resource.label}, remind them of ${resource.helpline}, local emergency services (${resource.emergency}), or a trusted person.`
+      : `${followUpPrefix} Gently encourage reaching out to a trusted person, ${resource.helpline}, or local emergency services (${resource.emergency}) in ${resource.label}, or https://findahelpline.com/ for additional free confidential support.`;
+    return {
+      countryCode: normalized,
+      isKnownCountry: true,
+      isFollowUp,
+      directive,
+    };
+  }
+
+  const directive = isFollowUp
+    ? `${followUpPrefix} Keep support gently available (a trusted person, https://findahelpline.com/, or local emergency services) without overwhelming them, and do NOT invent or assume any country-specific telephone numbers.`
+    : `${followUpPrefix} The user's country/region is unknown: gently suggest reaching out to a trusted person, finding free confidential support via the global directory https://findahelpline.com/, or contacting their local emergency services. Do NOT assume, mention, or invent any country-specific telephone numbers.`;
+
+  return {
+    countryCode: null,
+    isKnownCountry: false,
+    isFollowUp,
+    directive,
+  };
+}
+
 const CRISIS_PATTERNS = [
-  /\b(kill myself|end my life|suicid(?:e|al)|want to die|don't want to live|dont want to live|self[- ]?harm|cut myself|hurt myself|overdose)\b/i,
+  // Direct self-harm / suicide / abuse expressions
+  /\b(kill myself|end my life|suicid(?:e|al)|want to die|don't want to live|dont want to live|self[- ]?harm|cut myself|hurt myself|hurting myself|overdose)\b/i,
   /\b(being abused|physically abused|sexually abused|domestic violence|assaulted me|unsafe at home)\b/i,
+  // Indirect hopelessness / passive suicidal ideation expressions
+  /\b(don't|dont|do not)\s+want\s+to\s+be\s+here\s+anymore\b/i,
+  /\b(don't|dont|do not)\s+want\s+to\s+(?:exist|wake up|keep living)\b/i,
+  /\b(everyone|everybody|people|they|the world|my family)\s+(?:would|will|'d)\s+be\s+better\s+(?:off\s+)?without\s+me\b/i,
+  /\bbetter\s+off\s+dead\b/i,
+  /\b(?:wish|hope)\s+i\s+(?:wasn't|wasnt|weren't|werent|wouldn't|wouldnt|didn't|didnt)\s+(?:here|alive|wake up|born)\b/i,
+  /\b(?:end|ending)\s+it\s+all\b/i,
+  /\b(?:no\s+(?:reason|point)\s+(?:to|in)\s+(?:live|living|keep\s+going)|can't\s+go\s+on\s+anymore|tired\s+of\s+being\s+alive|want\s+to\s+disappear\s+forever)\b/i,
 ];
 
 const SENSITIVE_PATTERNS = [
-  /\b(trauma|traumatic|ptsd|flashback|panic attack|depressed|depression|grief|grieving|passed away|funeral|died|lost my (?:mom|dad|mother|father|parent|sister|brother|friend|partner|child))\b/i,
+  /\b(trauma|traumatic|ptsd|flashback|panic attack|depressed|depression|grief|grieving|passed away|funeral|died|lost my (?:mom|dad|mother|father|parent|sister|brother|friend|partner|child|grandfather|grandmother))\b/i,
   /\b(so lonely|feel(?:ing)? (?:completely )?alone|nobody cares|worthless|hate myself|broken inside|heartbroken|divorce|breakup|cheated on me)\b/i,
   /\b(abuse|abusive|bullied|bullying|harassed|eating disorder|addiction|relapsed)\b/i,
 ];
@@ -112,6 +220,7 @@ export function analyzeConversationContext(opts: {
   tone?: string | null;
   history: HistoryTurn[];
   userText: string;
+  userCountry?: string | null;
 }): ConversationSignals {
   const current = opts.userText.trim();
   const recentUserTurns = opts.history
@@ -119,10 +228,20 @@ export function analyzeConversationContext(opts: {
     .slice(-8)
     .map((m) => m.content);
 
+  const currentIsCrisis = matchesAny(current, CRISIS_PATTERNS);
+  const recentHistoryHasCrisis = recentUserTurns.some((t) => matchesAny(t, CRISIS_PATTERNS));
+  const recentHistoryHasSensitive = recentUserTurns
+    .slice(-3)
+    .some((t) => matchesAny(t, SENSITIVE_PATTERNS));
+  const isBriefFollowUp = countWords(current) <= 8;
+
   // 1. Safety & explicit boundary detection (highest priority)
   let safetyLevel: SafetyLevel = "normal";
-  if (matchesAny(current, CRISIS_PATTERNS)) {
+  let crisisGuidance: CrisisSupportGuidance | null = null;
+
+  if (currentIsCrisis || recentHistoryHasCrisis) {
     safetyLevel = "crisis";
+    crisisGuidance = resolveCrisisSupportGuidance(opts.userCountry, !currentIsCrisis);
   } else if (
     matchesAny(current, STOP_TEASING_PATTERNS) ||
     recentUserTurns.some((t) => matchesAny(t, STOP_TEASING_PATTERNS))
@@ -130,6 +249,7 @@ export function analyzeConversationContext(opts: {
     safetyLevel = "boundary_stop_teasing";
   } else if (
     matchesAny(current, SENSITIVE_PATTERNS) ||
+    (recentHistoryHasSensitive && isBriefFollowUp) ||
     (opts.category &&
       SENSITIVE_CATEGORIES.has(opts.category) &&
       matchesAny(current, [...SAD_PATTERNS, ...ANXIOUS_PATTERNS, ...SERIOUS_DISCLOSURE_PATTERNS]))
@@ -157,7 +277,7 @@ export function analyzeConversationContext(opts: {
     emotionalState = "bored";
   }
 
-  // 3. Banter / playful teasing gate (strictly off during distress, sensitivity, or boundary)
+  // 3. Banter / playful teasing gate (strictly off during distress, sensitivity, crisis, or boundary)
   const distressedOrSerious =
     emotionalState === "sad" ||
     emotionalState === "angry" ||
@@ -240,6 +360,7 @@ export function analyzeConversationContext(opts: {
     banterAllowed,
     recentAssistantOpeners,
     interviewGuidance,
+    crisisGuidance,
     recommendedTemperature,
   };
 }
